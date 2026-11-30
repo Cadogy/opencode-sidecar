@@ -52,6 +52,6 @@ Sidecar declares `untrustedWorkspaces: { supported: false }`, so it is disabled 
 
 Please report vulnerabilities privately through GitHub's private vulnerability reporting:
 
-https://github.com/charlesknapp/opencode-sidecar/security/advisories/new
+https://github.com/Cadogy/opencode-sidecar/security/advisories/new
 
-Please do not open a public issue for security problems, and never include secrets or credentials in reports. For everything else, use the issue tracker: https://github.com/charlesknapp/opencode-sidecar/issues
+Please do not open a public issue for security problems, and never include secrets or credentials in reports. For everything else, use the issue tracker: https://github.com/Cadogy/opencode-sidecar/issues

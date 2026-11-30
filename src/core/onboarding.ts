@@ -34,7 +34,7 @@ export const OPENCODE_LINKS = {
   account: "https://opencode.ai/auth",
   providers: "https://opencode.ai/docs/providers/",
   go: "https://opencode.ai/docs/go/",
-  setupGuide: "https://github.com/charlesknapp/opencode-sidecar#getting-started",
+  setupGuide: "https://github.com/Cadogy/opencode-sidecar#getting-started",
 } as const;
 
 export function deriveOnboarding(input: OnboardingInput): OnboardingView {

@@ -40,13 +40,13 @@ They are referenced from README.md with relative paths. On the Marketplace, `vsc
 
 ## Public URLs
 
-| Item       | URL                                                                      |
-| ---------- | ------------------------------------------------------------------------ |
-| Repository | https://github.com/charlesknapp/opencode-sidecar                         |
-| Homepage   | https://github.com/charlesknapp/opencode-sidecar#readme                  |
-| Issues     | https://github.com/charlesknapp/opencode-sidecar/issues                  |
-| Security   | https://github.com/charlesknapp/opencode-sidecar/security/advisories/new |
-| Releases   | https://github.com/charlesknapp/opencode-sidecar/releases                |
+| Item       | URL                                                                |
+| ---------- | ------------------------------------------------------------------ |
+| Repository | https://github.com/Cadogy/opencode-sidecar                         |
+| Homepage   | https://github.com/Cadogy/opencode-sidecar#readme                  |
+| Issues     | https://github.com/Cadogy/opencode-sidecar/issues                  |
+| Security   | https://github.com/Cadogy/opencode-sidecar/security/advisories/new |
+| Releases   | https://github.com/Cadogy/opencode-sidecar/releases                |
 
 `package.json` contains `repository`, `homepage` and `bugs`; packaging runs plain `vsce package` (no `--allow-missing-repository`, no `--skip-license`).
 
@@ -60,12 +60,14 @@ They are referenced from README.md with relative paths. On the Marketplace, `vsc
 
 Publishing uses **trusted publishing** (OIDC): no store token exists in the repository or anywhere else. Each store trusts this repository's `release.yml`, and GitHub vouches for each run with a short-lived token (`id-token: write`). Set up once:
 
-| Store                     | Where                                                                                  | Trust                                                                                     |
-| ------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| Visual Studio Marketplace | https://marketplace.visualstudio.com/manage → **cadogy** → **Trusted Publishing**      | GitHub repository `charlesknapp/opencode-sidecar`, workflow `release.yml`, no environment |
-| Open VSX                  | https://open-vsx.org/user-settings → namespace **cadogy**, then **Trusted Publishers** | The same repository and workflow, no environment                                          |
+| Store                     | Where                                                                                  | Trust                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Visual Studio Marketplace | https://marketplace.visualstudio.com/manage → **cadogy** → **Trusted Publishing**      | GitHub repository `Cadogy/opencode-sidecar`, workflow `release.yml`, no environment |
+| Open VSX                  | https://open-vsx.org/user-settings → namespace **cadogy**, then **Trusted Publishers** | The same repository and workflow, no environment                                    |
 
 Open VSX registers trusted publishers only for a namespace you own, which takes an approved ownership claim (an issue at https://github.com/EclipseFdn/open-vsx.org/issues). Until then, an access token from https://open-vsx.org/user-settings/tokens saved as the repository secret `OVSX_PAT` publishes instead; once the trusted publisher is registered, delete the secret and revoke the token.
+
+If the repository moves to another owner, update the trust on both stores before the next release. On the Marketplace, update or replace the policy with the new owner. On Open VSX, delete the trusted publisher and add it again: it matches the owner by ID, and an entry cannot be edited.
 
 Every step is safe to re-run (**Re-run all jobs**): the release keeps its notes and gets the VSIX replaced, and a version already on a store is skipped. If a store rejects a run, check that its trust names exactly this repository and `release.yml`.
 

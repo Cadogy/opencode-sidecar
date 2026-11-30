@@ -86,7 +86,7 @@ OpenCode is a capable agent. Sidecar is built so you can see and steer everythin
 1. Install **Sidecar for OpenCode** (`cadogy.opencode-sidecar`):
    - **VS Code:** search for it in the Extensions view, or get it from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=cadogy.opencode-sidecar).
    - **Cursor, Windsurf, VSCodium and other VS Code-based editors:** install it from [Open VSX](https://open-vsx.org/extension/cadogy/opencode-sidecar), which their Extensions view uses.
-   - **Offline:** download the `.vsix` from [Releases](https://github.com/charlesknapp/opencode-sidecar/releases) and run **Extensions: Install from VSIX…**.
+   - **Offline:** download the `.vsix` from [Releases](https://github.com/Cadogy/opencode-sidecar/releases) and run **Extensions: Install from VSIX…**.
 2. Click the **Sidecar** icon in the Activity Bar or the Status Bar.
 3. Follow the setup card if something is missing. **Install OpenCode** opens [the official install guide](https://opencode.ai/docs#install), **Start OpenCode** runs `opencode service start`, and **Sign in to OpenCode** runs OpenCode's own sign-in in a terminal. The card disappears once everything is ready, so if you already use OpenCode you won't see it.
 4. Pick a model in the model pill and start chatting.
@@ -206,7 +206,7 @@ On Windows and Linux, add your own shortcut for `opencodeSidecar.focusChat` (Ctr
 - Sidecar approves nothing by itself: only an approval mode or permission rule you set lets an action run without asking, and Auto still blocks destructive commands. The view runs under a strict content security policy, and every message from it is validated. Logs leave out prompts and file contents and redact secrets.
 - Bookmarks (a short excerpt and its session title) are stored locally in VS Code's workspace storage.
 
-Details are in [SECURITY.md](https://github.com/charlesknapp/opencode-sidecar/blob/main/SECURITY.md).
+Details are in [SECURITY.md](https://github.com/Cadogy/opencode-sidecar/blob/main/SECURITY.md).
 
 ## Known limitations
 
@@ -215,7 +215,7 @@ Details are in [SECURITY.md](https://github.com/charlesknapp/opencode-sidecar/bl
 - The prompt cache clock and the live tokens-a-second figure are estimates. Provider limits are shown only for OpenCode Go and OpenCode Console budgets, the only ones OpenCode reports.
 - Agent files are read with a YAML subset (block and flow mappings and lists, quoted and block strings, comments); a file using anchors, aliases or tags opens in the editor instead of the form. OpenCode 2.4 stores an agent's temperature but does not send it to the model yet.
 - OpenCode's auto-compaction threshold is set in its config (`compaction`) and cannot be changed through its API, so Sidecar does not offer it.
-- No voice input: VS Code does not let webviews use the microphone, and OpenCode's voice needs a paid OpenAI, Google or xAI key on the server ([details](https://github.com/charlesknapp/opencode-sidecar/blob/main/docs/OPENCODE_INTEGRATION.md#voice-input)).
+- No voice input: VS Code does not let webviews use the microphone, and OpenCode's voice needs a paid OpenAI, Google or xAI key on the server ([details](https://github.com/Cadogy/opencode-sidecar/blob/main/docs/OPENCODE_INTEGRATION.md#voice-input)).
 - In a long session, Find searches what shows: a large output or diff folded under **Show all** is searched once shown (its full text is a click away in an editor tab).
 - Reopening a session loads its newest 400 messages; **Load earlier messages** brings in more, up to 2,000.
 - The review knows the agent's changes from OpenCode's snapshots, which exist only in a Git repository. Edits made between two prompts (yours, or a `!` command's) are counted with the agent's, as OpenCode's session diff counts them. Files outside the folder are not reviewed. A change the agent made right next to one you already decided comes back as one new change to review.
@@ -275,7 +275,7 @@ Wherever VS Code 1.95+ and OpenCode 2.x run: Windows, macOS and Linux. It needs 
 
 ## Like it?
 
-If Sidecar is useful to you, a rating on the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=cadogy.opencode-sidecar&ssr=false#review-details) or [Open VSX](https://open-vsx.org/extension/cadogy/opencode-sidecar/reviews), or a [star on GitHub](https://github.com/charlesknapp/opencode-sidecar), helps other OpenCode users find it. Bugs and ideas are welcome in [Issues](https://github.com/charlesknapp/opencode-sidecar/issues).
+If Sidecar is useful to you, a rating on the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=cadogy.opencode-sidecar&ssr=false#review-details) or [Open VSX](https://open-vsx.org/extension/cadogy/opencode-sidecar/reviews), or a [star on GitHub](https://github.com/Cadogy/opencode-sidecar), helps other OpenCode users find it. Bugs and ideas are welcome in [Issues](https://github.com/Cadogy/opencode-sidecar/issues).
 
 ## About
 
@@ -283,4 +283,4 @@ Sidecar for OpenCode is an independent, community-built extension. It is not aff
 
 ## License
 
-MIT. See [LICENSE](https://github.com/charlesknapp/opencode-sidecar/blob/main/LICENSE). Source, issues and releases: https://github.com/charlesknapp/opencode-sidecar
+MIT. See [LICENSE](https://github.com/Cadogy/opencode-sidecar/blob/main/LICENSE). Source, issues and releases: https://github.com/Cadogy/opencode-sidecar

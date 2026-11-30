@@ -8,11 +8,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/charlesknapp/opencode-sidecar.git"
+    "url": "https://github.com/Cadogy/opencode-sidecar.git"
   },
-  "homepage": "https://github.com/charlesknapp/opencode-sidecar#readme",
+  "homepage": "https://github.com/Cadogy/opencode-sidecar#readme",
   "bugs": {
-    "url": "https://github.com/charlesknapp/opencode-sidecar/issues"
+    "url": "https://github.com/Cadogy/opencode-sidecar/issues"
   },
   "pricing": "Free",
   "icon": "media/icon.png",

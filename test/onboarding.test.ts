@@ -153,8 +153,7 @@ describe("onboarding: state derivation", () => {
       const u = new URL(url);
       assert.equal(u.protocol, "https:", k);
       assert.ok(
-        u.host === "opencode.ai" ||
-          (u.host === "github.com" && u.pathname === "/charlesknapp/opencode-sidecar"),
+        u.host === "opencode.ai" || (u.host === "github.com" && u.pathname === "/Cadogy/opencode-sidecar"),
         `${k}: ${url}`,
       );
     }

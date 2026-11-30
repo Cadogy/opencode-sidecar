@@ -166,7 +166,7 @@ codium --install-extension cadogy.opencode-sidecar`,
       {
         type: "steps",
         items: [
-          "Download the `.vsix` file from [GitHub Releases](https://github.com/charlesknapp/opencode-sidecar/releases).",
+          "Download the `.vsix` file from [GitHub Releases](https://github.com/Cadogy/opencode-sidecar/releases).",
           "Run **Extensions: Install from VSIX…** from the Command Palette and pick the file.",
         ],
       },
