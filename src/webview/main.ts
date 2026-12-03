@@ -60,6 +60,15 @@ import { Transcript } from "../shared/transcript";
 import { translate, type StringKey } from "./i18n";
 import { grammarFor, highlightBlock, highlightLine } from "./highlight";
 import { parseMarkdown, type Block, type Inline } from "./markdown";
+import {
+  clipQuote,
+  isPlanAgent,
+  locateQuote,
+  MAX_COMMENTS,
+  normalizeQuote,
+  planFeedback,
+  type PlanComment,
+} from "../shared/planReview";
 
 interface VsCodeApi {
   postMessage(message: WebviewMessage): void;
@@ -150,6 +159,7 @@ const persisted = vscode.getState() as
       mentions?: PromptMention[];
       pastes?: Paste[];
       pasteMemory?: string[];
+      planComments?: PlanComment[];
     }
   | undefined;
 if (persisted?.draft) draft = persisted.draft;
@@ -157,11 +167,17 @@ if (persisted?.delivery === "queue") deliveryMode = "queue";
 if (Array.isArray(persisted?.mentions)) mentions = persisted.mentions;
 if (Array.isArray(persisted?.pastes)) pastes = persisted.pastes;
 if (Array.isArray(persisted?.pasteMemory)) pasteMemory = persisted.pasteMemory;
+/** Comments on Plan answers, kept with the webview's state until they are sent or discarded. */
+let planComments: PlanComment[] = Array.isArray(persisted?.planComments)
+  ? persisted.planComments.filter(
+      (c) => c && typeof c.id === "string" && typeof c.itemId === "string" && typeof c.note === "string",
+    )
+  : [];
 
 const t = (key: StringKey) => translate(state?.locale ?? "en", key);
 
 function persist() {
-  vscode.setState({ draft, delivery: deliveryMode, mentions, pastes, pasteMemory });
+  vscode.setState({ draft, delivery: deliveryMode, mentions, pastes, pasteMemory, planComments });
 }
 
 // ------------------------------------------------------------------- icons
@@ -235,6 +251,7 @@ const ICON_PATHS: Record<string, string[]> = {
   check: ["M3 8.5l3.2 3.2L13 4.8"],
   search: ["M11.5 7a4.5 4.5 0 1 1-9 0a4.5 4.5 0 1 1 9 0", "M10.3 10.3L14 14"],
   star: ["M8 2.3l1.7 3.5 3.8.55-2.75 2.7.65 3.8L8 11.05l-3.4 1.8.65-3.8L2.5 6.35l3.8-.55z"],
+  comment: ["M2.5 3.5h11v7.5H7.5l-3 2.5V11h-2z", "M5 6.5h6M5 8.75h4"],
   file: ["M4 2.5h5l3 3v8a.5.5 0 0 1-.5.5h-7.5a.5.5 0 0 1-.5-.5v-10.5a.5.5 0 0 1 .5-.5z", "M9 2.5v3h3"],
   selection: ["M3 4h10M3 8h6M3 12h8", "F:M12 9.5h1.5v4H12z"],
   folder: ["M2.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"],
@@ -391,7 +408,14 @@ const revertEl = h("section", {
 const composerEl = h("footer", { className: "composer" });
 /** The message box and its status lines float over the bottom of the conversation. */
 /** Status lines (a staged rewind, changes, pending messages) sit on the box's top edge. */
-const stripsEl = h("div", { className: "strips" }, revertEl, changesEl, pendingEl);
+/** Comments on the plan waiting to be sent: Discard or Send feedback. */
+const planBarEl = h("section", {
+  className: "plan-bar",
+  "aria-label": "Plan review",
+  "data-testid": "plan-bar",
+  hidden: true,
+});
+const stripsEl = h("div", { className: "strips" }, planBarEl, revertEl, changesEl, pendingEl);
 /** "↓ Jump to latest" ("↓ 3 new"): shown above the box while the chat is scrolled up. */
 const jumpEl = h("button", {
   className: "jump",
@@ -8183,13 +8207,21 @@ function renderItem(item: TranscriptItem): HTMLElement {
   switch (item.kind) {
     case "user":
       return renderPrompt(item);
-    case "assistant":
+    case "assistant": {
+      const plan = isPlanAnswer(item);
+      const body = h("div", { className: "msg-body" }, ...renderBlocks(parseMarkdown(item.text), item.id));
+      if (plan) markPlanComments(body, item.id);
       return h(
         "div",
-        { className: "msg assistant" + (item.streaming ? " streaming" : ""), "data-testid": "assistant" },
-        h("div", { className: "msg-body" }, ...renderBlocks(parseMarkdown(item.text), item.id)),
-        isFinalAnswer(item) ? answerActions(item) : null,
+        {
+          className: "msg assistant" + (item.streaming ? " streaming" : "") + (plan ? " plan" : ""),
+          "data-testid": "assistant",
+        },
+        body,
+        plan ? planNotes(item.id) : null,
+        isFinalAnswer(item) ? answerActions(item, plan) : null,
       );
+    }
     case "reasoning": {
       // "Thought for 9s" when OpenCode reported both ends; history from before times existed says "Thought".
       const label = item.streaming
@@ -8648,6 +8680,441 @@ function scheduleMeasure(): void {
 }
 new ResizeObserver(() => scheduleMeasure()).observe(scroller);
 
+// ------------------------------------------------------------- plan review
+//
+// A Plan agent's answer can be reviewed like a document: select a passage and comment on
+// it (the floating Comment button, or the speech bubble under the answer, which with no
+// selection comments on the whole plan). Commented passages stay highlighted, the notes
+// sit under the answer, and a bar above the message box sends them all at once as one
+// message (with anything typed in the box), asking the agent to revise the plan.
+
+/** The comment being written (or edited, `editing` = its id). */
+let planDraft: { itemId: string; quote: string; note: string; editing: string | null } | null = null;
+
+/** The final answer of a turn whose last step ran on a planning agent. */
+function isPlanAnswer(item: Extract<TranscriptItem, { kind: "assistant" }>): boolean {
+  if (!isFinalAnswer(item)) return false;
+  const items = transcript.items;
+  for (let j = transcript.indexOf(item.id) + 1; j < items.length; j++) {
+    const x = items[j];
+    if (x.kind === "user") break;
+    if (x.kind === "turn-meta") return isPlanAgent(x.agent);
+  }
+  return false;
+}
+
+/** The comments of the open session whose answer is still in the conversation, in plan order. */
+function sessionPlanComments(): PlanComment[] {
+  const sid = state?.currentSession?.id;
+  if (!sid) return [];
+  const order = (c: PlanComment) => {
+    const it = transcript.get(c.itemId);
+    const at = c.quote && it?.kind === "assistant" ? (locateQuote(it.text, c.quote)?.start ?? 0) : -1;
+    return [transcript.indexOf(c.itemId), at];
+  };
+  return planComments
+    .filter((c) => c.sessionID === sid && transcript.get(c.itemId)?.kind === "assistant")
+    .map((c) => ({ c, k: order(c) }))
+    .sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1])
+    .map((x) => x.c);
+}
+
+/** Text nodes of an answer that a selection or a highlight can cover (not its buttons). */
+function planTextNodes(root: Node): Text[] {
+  const out: Text[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) =>
+      n.parentElement?.closest("button, .codeblock-bar, [aria-hidden='true']")
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT,
+  });
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) out.push(n as Text);
+  return out;
+}
+
+/** The selection, when it lies inside one plan answer: that answer and the passage. */
+function planSelection(): { itemId: string; quote: string; range: Range } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const bodyOf = (n: Node) =>
+    (n instanceof Element ? n : n.parentElement)?.closest<HTMLElement>(".msg.assistant.plan .msg-body");
+  const body = bodyOf(range.startContainer);
+  if (!body || body !== bodyOf(range.endContainer)) return null;
+  const itemId = body.closest<HTMLElement>("[data-id]")?.dataset.id;
+  if (!itemId) return null;
+  let text = "";
+  for (const n of planTextNodes(body)) {
+    if (!range.intersectsNode(n)) continue;
+    const from = n === range.startContainer ? range.startOffset : 0;
+    const to = n === range.endContainer ? range.endOffset : n.data.length;
+    // Text nodes of separate blocks touch; a space keeps their words apart.
+    text += n.data.slice(from, to) + " ";
+  }
+  const quote = normalizeQuote(text);
+  return quote ? { itemId, quote, range } : null;
+}
+
+/** Wraps the passage of each comment on this answer (and the draft's) in a highlight. */
+function markPlanComments(body: HTMLElement, itemId: string): void {
+  const marks: Array<{ id: string; quote: string; draft: boolean }> = sessionPlanComments()
+    .filter((c) => c.itemId === itemId && c.quote && c.id !== planDraft?.editing)
+    .map((c) => ({ id: c.id, quote: c.quote, draft: false }));
+  if (planDraft?.itemId === itemId && planDraft.quote)
+    marks.push({ id: planDraft.editing ?? "draft", quote: planDraft.quote, draft: true });
+  for (const m of marks) {
+    // Each pass reads the nodes again: an earlier highlight split some of them.
+    const nodes = planTextNodes(body);
+    const starts: number[] = [];
+    let full = "";
+    for (const n of nodes) {
+      starts.push(full.length);
+      full += n.data;
+    }
+    const at = locateQuote(full, m.quote);
+    if (!at) continue;
+    nodes.forEach((n, i) => {
+      const a = Math.max(at.start - starts[i], 0);
+      const b = Math.min(at.end - starts[i], n.data.length);
+      if (b <= a || !n.data.slice(a, b).trim()) return;
+      const range = document.createRange();
+      range.setStart(n, a);
+      range.setEnd(n, b);
+      range.surroundContents(
+        h("mark", {
+          className: "plan-mark" + (m.draft ? " draft" : ""),
+          "data-c": m.id,
+          "data-testid": "plan-mark",
+        }),
+      );
+    });
+  }
+}
+
+/** The notes under a plan answer, and the comment being written. */
+function planNotes(itemId: string): HTMLElement | null {
+  const list = sessionPlanComments().filter((c) => c.itemId === itemId);
+  const draft = planDraft?.itemId === itemId ? planDraft : null;
+  if (!list.length && !draft) return null;
+  const cards = list.map((c) => (draft?.editing === c.id ? planDraftCard(draft) : planNoteCard(c)));
+  if (draft && !draft.editing) cards.push(planDraftCard(draft));
+  return h("div", { className: "plan-notes", "data-testid": "plan-notes" }, ...cards);
+}
+
+const quoteEl = (quote: string) =>
+  quote
+    ? h("blockquote", { className: "plan-quote", dir: "auto" }, clipQuote(quote, 240))
+    : h("div", { className: "plan-quote whole" }, "On the whole plan");
+
+function planNoteCard(c: PlanComment): HTMLElement {
+  const hot = (on: boolean) => {
+    for (const m of listEl.querySelectorAll<HTMLElement>(`mark.plan-mark[data-c="${CSS.escape(c.id)}"]`))
+      m.classList.toggle("hot", on);
+  };
+  return h(
+    "div",
+    {
+      className: "plan-note",
+      "data-note": c.id,
+      "data-testid": "plan-note",
+      onmouseenter: () => hot(true),
+      onmouseleave: () => hot(false),
+    },
+    quoteEl(c.quote),
+    h("div", { className: "plan-note-text", dir: "auto" }, c.note),
+    h(
+      "div",
+      { className: "plan-note-acts" },
+      h(
+        "button",
+        {
+          className: "ico act",
+          "data-tip": "Edit",
+          "aria-label": "Edit comment",
+          "data-testid": "plan-note-edit",
+          "data-key": `plan-edit:${c.id}`,
+          onclick: () => {
+            planDraft = { itemId: c.itemId, quote: c.quote, note: c.note, editing: c.id };
+            refreshPlanItem(c.itemId, true);
+          },
+        },
+        icon("pencil"),
+      ),
+      h(
+        "button",
+        {
+          className: "ico act",
+          "data-tip": "Delete",
+          "aria-label": "Delete comment",
+          "data-testid": "plan-note-delete",
+          onclick: () => {
+            planComments = planComments.filter((x) => x.id !== c.id);
+            persist();
+            refreshPlanItem(c.itemId);
+          },
+        },
+        icon("trash"),
+      ),
+    ),
+  );
+}
+
+function planDraftCard(d: NonNullable<typeof planDraft>): HTMLElement {
+  const area = h("textarea", {
+    className: "plan-draft-input",
+    rows: 3,
+    placeholder: d.quote ? "What should change here?" : "What should change in the plan?",
+    "aria-label": "Comment",
+    "data-key": "plan-draft",
+    "data-testid": "plan-draft",
+  }) as HTMLTextAreaElement;
+  area.value = d.note;
+  const save = h(
+    "button",
+    { className: "btn primary small", "data-testid": "plan-draft-save", onclick: () => savePlanDraft() },
+    d.editing ? "Save" : "Comment",
+  ) as HTMLButtonElement;
+  save.disabled = !d.note.trim();
+  area.addEventListener("input", () => {
+    if (planDraft) planDraft.note = area.value;
+    save.disabled = !area.value.trim();
+  });
+  area.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      savePlanDraft();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPlanDraft();
+    }
+  });
+  return h(
+    "div",
+    { className: "plan-note draft", "data-testid": "plan-draft-card" },
+    quoteEl(d.quote),
+    area,
+    h(
+      "div",
+      { className: "plan-draft-acts" },
+      h("span", { className: "muted small" }, "Ctrl+Enter to save"),
+      h(
+        "button",
+        {
+          className: "btn subtle small",
+          "data-testid": "plan-draft-cancel",
+          onclick: () => cancelPlanDraft(),
+        },
+        "Cancel",
+      ),
+      save,
+    ),
+  );
+}
+
+/** Opens a comment on a plan answer: on `quote`, or on the whole plan when it is empty. */
+function startPlanComment(itemId: string, quote: string): void {
+  const prev = planDraft;
+  planDraft = {
+    itemId,
+    quote,
+    note: prev?.itemId === itemId && !prev.editing ? prev.note : "",
+    editing: null,
+  };
+  window.getSelection()?.removeAllRanges();
+  hidePlanFab();
+  if (prev && prev.itemId !== itemId) refreshPlanItem(prev.itemId);
+  refreshPlanItem(itemId, true);
+}
+
+function cancelPlanDraft(): void {
+  const d = planDraft;
+  planDraft = null;
+  if (d) refreshPlanItem(d.itemId);
+}
+
+function savePlanDraft(): void {
+  const d = planDraft;
+  const sid = state?.currentSession?.id;
+  if (!d || !sid || !d.note.trim()) return;
+  if (d.editing) {
+    planComments = planComments.map((c) => (c.id === d.editing ? { ...c, note: d.note.trim() } : c));
+  } else {
+    const c: PlanComment = {
+      id: `pc${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      sessionID: sid,
+      itemId: d.itemId,
+      quote: d.quote,
+      note: d.note.trim(),
+    };
+    // A few sessions' worth at most: the oldest go first.
+    planComments = [...planComments, c].slice(-MAX_COMMENTS * 4);
+  }
+  planDraft = null;
+  persist();
+  refreshPlanItem(d.itemId);
+}
+
+/** Draws a plan answer again (its highlights and notes) and the review bar. */
+function refreshPlanItem(itemId: string, focusDraft = false): void {
+  renderItemById(itemId);
+  renderPlanBar();
+  if (focusDraft) {
+    const area = itemEls.get(itemId)?.querySelector<HTMLTextAreaElement>(".plan-draft-input");
+    if (area) {
+      area.focus({ preventScroll: true });
+      area.setSelectionRange(area.value.length, area.value.length);
+      revealAboveBox(area.closest<HTMLElement>(".plan-note") ?? area);
+    }
+  }
+}
+
+/** Scrolls the chat so `el` shows whole, clear of the message box floating over its bottom. */
+function revealAboveBox(el: HTMLElement): void {
+  const view = scroller.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  const top = view.top + 8;
+  const bottom = view.bottom - bottomEl.offsetHeight - 8;
+  if (r.bottom > bottom) scroller.scrollTop += Math.min(r.bottom - bottom, r.top - top);
+  else if (r.top < top) scroller.scrollTop -= top - r.top;
+}
+
+function renderPlanBar(): void {
+  const list = subView ? [] : sessionPlanComments();
+  planBarEl.hidden = !list.length;
+  if (!list.length) {
+    planBarEl.replaceChildren();
+    return;
+  }
+  const connected = state?.connection.kind === "connected" && state.onboarding.stage === "ready";
+  planBarEl.replaceChildren(
+    icon("comment"),
+    h(
+      "span",
+      { className: "plan-bar-text" },
+      `${list.length} comment${list.length === 1 ? "" : "s"} on the plan`,
+      h("span", { className: "muted" }, " · sent together, with what you type below"),
+    ),
+    h(
+      "button",
+      {
+        className: "btn subtle small",
+        "data-testid": "plan-discard",
+        onclick: async () => {
+          const pick = await confirmDialog({
+            title: "Discard your comments?",
+            body: `The ${list.length === 1 ? "comment" : `${list.length} comments`} on the plan will be deleted without being sent.`,
+            choices: [{ value: "discard", label: "Discard", danger: true, testid: "plan-discard-confirm" }],
+          });
+          if (pick) discardPlanComments();
+        },
+      },
+      "Discard",
+    ),
+    h(
+      "button",
+      {
+        className: "btn primary small",
+        "data-testid": "plan-send",
+        "data-tip": "Send the comments to the agent and ask for a revised plan",
+        disabled: !connected,
+        onclick: () => sendPlanFeedback(),
+      },
+      "Send feedback",
+    ),
+  );
+}
+
+function discardPlanComments(): void {
+  const sid = state?.currentSession?.id;
+  const items = new Set(planComments.filter((c) => c.sessionID === sid).map((c) => c.itemId));
+  planComments = planComments.filter((c) => c.sessionID !== sid);
+  if (planDraft && items.has(planDraft.itemId)) planDraft = null;
+  persist();
+  for (const id of items) renderItemById(id);
+  renderPlanBar();
+}
+
+/**
+ * Sends every comment of the session as one message, with the message box's text (and
+ * its attachments, mentions and pastes) as more feedback. A command or `!line` in the
+ * box stays there; the comments go on their own.
+ */
+function sendPlanFeedback(): void {
+  const list = sessionPlanComments();
+  if (!list.length || !state || state.connection.kind !== "connected") return;
+  const typed = input.value;
+  const own = /^\s*[/!]/.test(typed);
+  const text = planFeedback(list, own ? "" : typed);
+  if (own) send({ type: "send", text, ...(state.busy ? { delivery: deliveryMode } : {}) });
+  else {
+    input.value = text;
+    submit();
+    if (input.value) {
+      // Not sent (the box refused it): keep the comments and what was typed.
+      input.value = typed;
+      return;
+    }
+  }
+  const sid = state.currentSession?.id;
+  const items = new Set(list.map((c) => c.itemId));
+  planComments = planComments.filter((c) => c.sessionID !== sid);
+  if (planDraft && items.has(planDraft.itemId)) planDraft = null;
+  persist();
+  for (const id of items) renderItemById(id);
+  renderPlanBar();
+}
+
+/** "Comment" over a passage selected in a plan answer. */
+const planFab = h(
+  "button",
+  {
+    className: "plan-fab",
+    hidden: true,
+    "data-testid": "plan-fab",
+    onmousedown: (e: Event) => e.preventDefault(),
+    onclick: () => {
+      const sel = planSelection();
+      if (sel) startPlanComment(sel.itemId, sel.quote);
+    },
+  },
+  icon("comment"),
+  "Comment",
+);
+function hidePlanFab(): void {
+  planFab.hidden = true;
+}
+let planFabFrame = 0;
+document.addEventListener("selectionchange", () => {
+  if (planFabFrame) return;
+  planFabFrame = requestAnimationFrame(() => {
+    planFabFrame = 0;
+    const sel = subView ? null : planSelection();
+    if (!sel) return hidePlanFab();
+    const rects = sel.range.getClientRects();
+    const r = rects[rects.length - 1] ?? sel.range.getBoundingClientRect();
+    if (!planFab.isConnected) document.body.append(planFab);
+    planFab.hidden = false;
+    const w = planFab.offsetWidth;
+    const below = r.bottom + 6 + planFab.offsetHeight < window.innerHeight;
+    planFab.style.left = `${Math.round(Math.max(8, Math.min(r.right - w / 2, window.innerWidth - w - 8)))}px`;
+    planFab.style.top = `${Math.round(below ? r.bottom + 6 : r.top - planFab.offsetHeight - 6)}px`;
+  });
+});
+// A highlight shows its note.
+listEl.addEventListener("click", (e) => {
+  const mark = (e.target as Element).closest?.<HTMLElement>("mark.plan-mark");
+  if (!mark || window.getSelection()?.isCollapsed === false) return;
+  const card = mark
+    .closest(".msg.assistant")
+    ?.querySelector<HTMLElement>(`[data-note="${CSS.escape(mark.dataset.c ?? "")}"]`);
+  if (!card) return;
+  revealAboveBox(card);
+  card.classList.remove("flash");
+  void card.offsetWidth;
+  card.classList.add("flash");
+});
+
 // ---------------------------------------------------------- answer actions
 
 /**
@@ -8667,7 +9134,7 @@ function isFinalAnswer(item: Extract<TranscriptItem, { kind: "assistant" }>): bo
   return !state?.busy;
 }
 
-function answerActions(item: Extract<TranscriptItem, { kind: "assistant" }>): HTMLElement {
+function answerActions(item: Extract<TranscriptItem, { kind: "assistant" }>, plan = false): HTMLElement {
   const key = `msg:${item.id}`;
   const fb = copyFeedback.get(key);
   const marked = !!state?.bookmarks.some(
@@ -8713,6 +9180,24 @@ function answerActions(item: Extract<TranscriptItem, { kind: "assistant" }>): HT
       },
       icon("notes"),
     ),
+    plan
+      ? h(
+          "button",
+          {
+            className: "ico act",
+            title: "Comment on the plan (on the selected text, or on the whole plan)",
+            "aria-label": "Comment on the plan",
+            "data-testid": "plan-comment",
+            // Keep the selection: it is what the comment is about.
+            onmousedown: (e: Event) => e.preventDefault(),
+            onclick: () => {
+              const sel = planSelection();
+              startPlanComment(item.id, sel?.itemId === item.id ? sel.quote : "");
+            },
+          },
+          icon("comment"),
+        )
+      : null,
     fb === "failed" ? h("span", { className: "copy-error small", role: "alert" }, t("copyFailed")) : null,
   );
 }
@@ -9145,6 +9630,16 @@ function renderItemById(id: string) {
   itemEls.set(id, el);
   const group = el.parentElement?.closest<HTMLElement>(".tl-group");
   if (group) updateGroup(group);
+  if (item.kind === "turn-meta" && !subView) {
+    for (let j = tr.indexOf(id) - 1; j >= 0; j--) {
+      const before = tr.items[j];
+      if (before.kind === "user") break;
+      if (before.kind === "assistant") {
+        if (itemEls.has(before.id) && before.text.trim()) scheduleItems([before.id]);
+        break;
+      }
+    }
+  }
   if (!prev && item.kind === "assistant") {
     for (let j = tr.indexOf(id) - 1; j >= 0; j--) {
       const before = tr.items[j];
@@ -10235,6 +10730,7 @@ function render() {
   renderChanges(state);
   renderPending(state);
   renderRevert(state);
+  renderPlanBar();
   renderGoal(state);
   renderHistory(state);
   syncSubagentView(state);

@@ -760,6 +760,8 @@ export type TranscriptItem =
       /** Tokens a second; null when OpenCode reported no stream timing. */
       rate: number | null;
       cost: number | null;
+      /** The agent of the turn's last step (Plan's answers can be reviewed); absent when unknown. */
+      agent?: string;
     }
   | {
       kind: "budget";

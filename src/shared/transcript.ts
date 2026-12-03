@@ -295,6 +295,7 @@ export class Transcript {
               tokens: steps.tokens,
               rate: steps.streamMs > 0 ? steps.timedTokens / (steps.streamMs / 1000) : null,
               cost: steps.cost,
+              ...(steps.agent ? { agent: steps.agent } : {}),
             }),
           );
         }
@@ -354,6 +355,7 @@ export class Transcript {
         t.steps++;
         t.tokens += ev.tokens.output + ev.tokens.reasoning;
         if (ev.modelKey && !t.models.includes(ev.modelKey)) t.models.push(ev.modelKey);
+        if (ev.agent) t.agent = ev.agent;
         if (ev.cost != null) t.cost = (t.cost ?? 0) + ev.cost;
         // Only steps OpenCode timed count toward the speed.
         if (stepRate(ev.tokens, ev.streamMs) !== null) {
@@ -404,6 +406,8 @@ function newTurnSteps() {
     streamMs: 0,
     cost: null as number | null,
     models: [] as string[],
+    /** The agent of the turn's last step that named one (the one that wrote its answer). */
+    agent: null as string | null,
   };
 }
 

@@ -11,6 +11,8 @@ OpenCode 2 runs one shared **background service** per user (`opencode service st
 
 The password stays in memory and is only sent to that loopback URL. With `opencodeSidecar.serverUrl` set, that URL is used instead (loopback unless `allowRemoteServer` is on), with the first of: a password stored for that URL's origin with **Sidecar: Set Server Password…** (VS Code secret storage), the registered service's password (only for its own origin), or `OPENCODE_SERVER_PASSWORD` / `OPENCODE_PASSWORD` from the environment, the variables OpenCode's CLI reads for `--server`. OpenCode's clients send the username `opencode` (2.4.2 checks only the password); `opencodeSidecar.serverUsername` changes it for a proxy in front of the server. A `401` without a password reads "requires a password", with one "rejected the password", and the setup screen offers **Set password…**. The sign-in terminal for such a server gets the stored password as `OPENCODE_SERVER_PASSWORD`.
 
+OpenCode 2.4.2's Plan agent is told to discuss its plan in the conversation and write no plan file unless asked, so plan review works on the Plan answer's text. The turn's agent comes from its steps (`agent` on each step, live and in history); the last step's agent decides whether the final answer is a plan.
+
 **Start OpenCode** runs `opencode service start` with the discovered executable and polls discovery. Executable discovery (`src/core/cliDiscovery.ts`): the `opencodeSidecar.executablePath` setting, then `PATH`, then known install locations.
 
 ## Endpoints

@@ -21,6 +21,7 @@ import type {
   SubagentView,
   TranscriptItem,
 } from "../../src/shared/model";
+import { planFeedback } from "../../src/shared/planReview";
 import type { HostMessage, ViewState } from "../../src/shared/protocol";
 import { longSession } from "./perfData";
 
@@ -354,6 +355,136 @@ describe(
         state: baseState({ connection: { kind: "error", message: "No response" }, onboarding }),
       });
       assert.equal(await page.$('[data-testid="onb-server-password"]'), null);
+    });
+
+    it("reviews a plan: comments on passages and on the whole plan, then sends them as one message (#4)", async () => {
+      const PLAN = "# Plan\n\n1. Add the users table\n2. Backfill the rows\n3. Switch reads to the new table";
+      const turn = (n: number, agent: string): TranscriptItem[] => [
+        { kind: "user", id: `user:u${n}`, text: "migrate users", attachments: [] },
+        { kind: "assistant", id: `text:a${n}`, text: PLAN, streaming: false },
+        {
+          kind: "turn-meta",
+          id: `meta:${n}`,
+          models: ["p/m"],
+          steps: 1,
+          tokens: 10,
+          rate: null,
+          cost: null,
+          agent,
+        },
+      ];
+      await host({ type: "transcript", items: [...turn(1, "build"), ...turn(2, "plan")] });
+      assert.deepEqual(
+        await page.$$eval(".msg.assistant", (els) => els.map((e) => e.classList.contains("plan"))),
+        [false, true],
+        "only the Plan agent's answer is a plan",
+      );
+      assert.equal(await page.$$eval('[data-testid="plan-comment"]', (b) => b.length), 1);
+
+      // Select a passage: the Comment button appears over it.
+      await page.evaluate(() => {
+        const li = [...document.querySelectorAll(".msg.assistant.plan li")].find((x) =>
+          x.textContent!.includes("Backfill"),
+        )!;
+        const range = document.createRange();
+        range.selectNodeContents(li);
+        getSelection()!.removeAllRanges();
+        getSelection()!.addRange(range);
+      });
+      await page.waitForSelector('[data-testid="plan-fab"]:not([hidden])');
+      await page.click('[data-testid="plan-fab"]');
+      assert.equal(await text('[data-testid="plan-draft-card"] .plan-quote'), "Backfill the rows");
+      assert.equal(await text("mark.plan-mark.draft"), "Backfill the rows");
+      assert.equal(
+        await page.evaluate(() => (document.activeElement as HTMLElement).dataset.testid),
+        "plan-draft",
+      );
+      await page.keyboard.type("Do it in batches of 1000");
+      await page.keyboard.down("Control");
+      await page.keyboard.press("Enter");
+      await page.keyboard.up("Control");
+      assert.equal(await text('[data-testid="plan-note"] .plan-note-text'), "Do it in batches of 1000");
+      assert.equal(await text("mark.plan-mark:not(.draft)"), "Backfill the rows");
+      assert.match(await text('[data-testid="plan-bar"]'), /1 comment on the plan/);
+
+      // With nothing selected, the button under the answer comments on the whole plan.
+      await page.click('[data-testid="plan-comment"]');
+      assert.equal(await text('[data-testid="plan-draft-card"] .plan-quote'), "On the whole plan");
+      await page.keyboard.type("Add a rollback step");
+      await page.click('[data-testid="plan-draft-save"]');
+      assert.match(await text('[data-testid="plan-bar"]'), /2 comments on the plan/);
+
+      // Notes follow the plan: the whole-plan one first. Edit one in place.
+      await page.$$eval('[data-testid="plan-note"]', (cards) =>
+        cards
+          .find((c) => c.textContent!.includes("batches"))!
+          .querySelector<HTMLElement>('[data-testid="plan-note-edit"]')!
+          .click(),
+      );
+      await page.keyboard.type(", in a transaction");
+      await page.click('[data-testid="plan-draft-save"]');
+      const notes = await page.$$eval('[data-testid="plan-note"] .plan-note-text', (n) =>
+        n.map((x) => x.textContent),
+      );
+      assert.deepEqual(notes, ["Add a rollback step", "Do it in batches of 1000, in a transaction"]);
+
+      // A new state (here: another push) keeps the highlight and the notes.
+      await host({ type: "state", state: baseState({ steps: 15 }) });
+      assert.equal(await page.$$eval('[data-testid="plan-note"]', (n) => n.length), 2);
+      assert.equal(await text("mark.plan-mark"), "Backfill the rows");
+
+      // Send feedback: one message with the comments (whole plan first) and what was typed.
+      await page.click("textarea");
+      await page.keyboard.type("Keep it short");
+      await clearSent();
+      await page.click('[data-testid="plan-send"]');
+      assert.deepEqual(await lastSent("send"), {
+        type: "send",
+        text: planFeedback(
+          [
+            { quote: "", note: "Add a rollback step" },
+            { quote: "Backfill the rows", note: "Do it in batches of 1000, in a transaction" },
+          ],
+          "Keep it short",
+        ),
+      });
+      assert.equal(await page.$eval("textarea", (t) => (t as HTMLTextAreaElement).value), "");
+      assert.equal(await page.$eval('[data-testid="plan-bar"]', (b) => (b as HTMLElement).hidden), true);
+      assert.equal(await page.$("mark.plan-mark"), null);
+      assert.equal(await page.$('[data-testid="plan-note"]'), null);
+    });
+
+    it("discards plan comments after asking, and keeps them per session", async () => {
+      const items: TranscriptItem[] = [
+        { kind: "user", id: "user:u1", text: "plan", attachments: [] },
+        { kind: "assistant", id: "text:a1", text: "1. One\n2. Two", streaming: false },
+        {
+          kind: "turn-meta",
+          id: "meta:1",
+          models: ["p/m"],
+          steps: 1,
+          tokens: 1,
+          rate: null,
+          cost: null,
+          agent: "plan",
+        },
+      ];
+      await host({ type: "transcript", items });
+      await page.click('[data-testid="plan-comment"]');
+      await page.keyboard.type("Too vague");
+      await page.click('[data-testid="plan-draft-save"]');
+      // Another session does not see it.
+      await host({
+        type: "state",
+        state: baseState({ currentSession: { id: "ses_2", title: "Other" } }),
+      });
+      assert.equal(await page.$eval('[data-testid="plan-bar"]', (b) => (b as HTMLElement).hidden), true);
+      await host({ type: "state", state: baseState() });
+      assert.equal(await page.$eval('[data-testid="plan-bar"]', (b) => (b as HTMLElement).hidden), false);
+      await page.click('[data-testid="plan-discard"]');
+      await page.click('[data-testid="plan-discard-confirm"]');
+      assert.equal(await page.$('[data-testid="plan-note"]'), null);
+      assert.equal(await page.$eval('[data-testid="plan-bar"]', (b) => (b as HTMLElement).hidden), true);
     });
 
     it("Copy sits under a turn's final answer, sends the item id and shows ✓ Copied, then resets", async () => {
