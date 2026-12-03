@@ -245,6 +245,31 @@ describe(
       assert.equal(await page.$eval("textarea", (t) => (t as HTMLTextAreaElement).value), "");
     });
 
+    it("offers Set password when the server asks for one (#6)", async () => {
+      const onboarding = {
+        stage: "error" as const,
+        checklist: { installed: "done", connected: "todo", account: "todo", models: "todo" } as const,
+        hint: null,
+        signIn: "idle" as const,
+      };
+      await host({
+        type: "state",
+        state: baseState({
+          connection: { kind: "error", message: "http://10.0.0.5:4096 requires a password", auth: true },
+          onboarding,
+        }),
+      });
+      assert.match(await text(".onboarding, [data-testid='onboarding']"), /OPENCODE_SERVER_PASSWORD/);
+      await page.click('[data-testid="onb-server-password"]');
+      assert.deepEqual(await lastSent("setServerPassword"), { type: "setServerPassword" });
+      // Any other connection error has no such button.
+      await host({
+        type: "state",
+        state: baseState({ connection: { kind: "error", message: "No response" }, onboarding }),
+      });
+      assert.equal(await page.$('[data-testid="onb-server-password"]'), null);
+    });
+
     it("Copy sits under a turn's final answer, sends the item id and shows ✓ Copied, then resets", async () => {
       const items: TranscriptItem[] = [{ kind: "assistant", id: "text:m:0", text: REPORT, streaming: false }];
       await host({ type: "transcript", items });

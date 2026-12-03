@@ -106,6 +106,16 @@
         "category": "Sidecar"
       },
       {
+        "command": "opencodeSidecar.setServerPassword",
+        "title": "Set Server Password…",
+        "category": "Sidecar"
+      },
+      {
+        "command": "opencodeSidecar.clearServerPassword",
+        "title": "Forget Server Password",
+        "category": "Sidecar"
+      },
+      {
         "command": "opencodeSidecar.manageProviders",
         "title": "Manage Providers",
         "category": "Sidecar"
@@ -264,6 +274,14 @@
       ],
       "commandPalette": [
         {
+          "command": "opencodeSidecar.setServerPassword",
+          "when": "config.opencodeSidecar.serverUrl"
+        },
+        {
+          "command": "opencodeSidecar.clearServerPassword",
+          "when": "config.opencodeSidecar.serverUrl"
+        },
+        {
           "command": "opencodeSidecar.fixWithOpenCode",
           "when": "false"
         },
@@ -347,7 +365,13 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "URL of a running OpenCode server, e.g. `http://127.0.0.1:4096`. Leave empty to use the OpenCode background service discovered on this machine. Non-loopback URLs are refused unless `#opencodeSidecar.allowRemoteServer#` is enabled."
+          "markdownDescription": "URL of a running OpenCode server, e.g. `http://127.0.0.1:4096`. Leave empty to use the OpenCode background service discovered on this machine. Non-loopback URLs are refused unless `#opencodeSidecar.allowRemoteServer#` is enabled. If the server needs a password (OpenCode's `OPENCODE_SERVER_PASSWORD`), run **Sidecar: Set Server Password…**: it is kept in VS Code's secret storage for that server, never in settings."
+        },
+        "opencodeSidecar.serverUsername": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "HTTP Basic username sent with the password of `#opencodeSidecar.serverUrl#`. Leave empty for `opencode`, the name OpenCode's own clients use; change it only for a proxy in front of the server that expects another."
         },
         "opencodeSidecar.allowRemoteServer": {
           "type": "boolean",

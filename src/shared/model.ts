@@ -9,7 +9,8 @@ export type ConnectionStatus =
   | { kind: "connected"; version: string; url: string }
   | { kind: "not-running"; canStart: boolean; detail: string }
   | { kind: "cli-not-found"; searched: string[] }
-  | { kind: "error"; message: string };
+  /** `auth`: the server asked for a password, or rejected the one Sidecar sent. */
+  | { kind: "error"; message: string; auth?: boolean };
 
 /**
  * Account / provider evidence from OpenCode's integration list. Only states and counts:

@@ -36,8 +36,10 @@ import {
 } from "../opencode/client";
 import {
   cliVersion,
+  DEFAULT_USERNAME,
   discoverServer,
   parseRegistration,
+  serverOrigin,
   serviceFilePath,
   startService,
 } from "../opencode/service";
@@ -78,6 +80,8 @@ const HINT_KEY = "opencodeSidecar.placementHintDismissed";
 /** Bookmarked answers, per workspace (OpenCode has no bookmark store). */
 const BOOKMARKS_KEY = "opencodeSidecar.bookmarks";
 const MAX_BOOKMARKS = 200;
+/** Secret storage key of the password for a server in `serverUrl`, per origin. */
+const serverPasswordKey = (origin: string) => `opencodeSidecar.serverPassword:${origin}`;
 const SIGN_IN_HINT_KEY = "opencodeSidecar.signInHintDismissed";
 /** Set once "Don't ask again" was chosen when switching to Auto. */
 const AUTO_CONFIRMED_KEY = "opencodeSidecar.autoModeConfirmed";
@@ -194,6 +198,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.disposables.push(this.statusItem);
     this.updateStatusBar(null);
     this.disposables.push(
+      context.secrets.onDidChange((e) => {
+        const origin = serverOrigin(readConfig().serverUrl);
+        if (origin && e.key === serverPasswordKey(origin)) void this.reconnect();
+      }),
+    );
+    this.disposables.push(
       vscode.window.onDidCloseTerminal((t) => {
         if (t === this.signInTerminal) void this.finishSignIn(t);
       }),
@@ -225,6 +235,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (!e.affectsConfiguration(CONFIG_SECTION)) return;
         if (
           e.affectsConfiguration(`${CONFIG_SECTION}.serverUrl`) ||
+          e.affectsConfiguration(`${CONFIG_SECTION}.serverUsername`) ||
           e.affectsConfiguration(`${CONFIG_SECTION}.allowRemoteServer`) ||
           e.affectsConfiguration(`${CONFIG_SECTION}.executablePath`)
         ) {
@@ -520,7 +531,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const cfg = readConfig();
     this.setConnection({ kind: "connecting" });
     const outcome = await discoverServer(
-      { serverUrl: cfg.serverUrl, allowRemote: cfg.allowRemoteServer },
+      {
+        serverUrl: cfg.serverUrl,
+        allowRemote: cfg.allowRemoteServer,
+        credentials: { username: cfg.serverUsername, password: await this.storedServerPassword() },
+      },
       {
         readFile: (f) => fs.promises.readFile(f, "utf8").catch(() => undefined),
         fetch,
@@ -530,7 +545,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (!outcome.ok) {
       this.log.warn(`OpenCode server not available: ${outcome.detail}`);
       if (outcome.reason === "invalid-setting" || outcome.reason === "unauthorized") {
-        this.setConnection({ kind: "error", message: outcome.detail });
+        this.setConnection({
+          kind: "error",
+          message: outcome.detail,
+          ...(outcome.reason === "unauthorized" && cfg.serverUrl.trim() ? { auth: true } : {}),
+        });
         return;
       }
       const cli = this.findCli();
@@ -681,6 +700,68 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.reconnect();
   }
 
+  /** The password stored for the server in `serverUrl`; undefined without one (or without a URL). */
+  private async storedServerPassword(): Promise<string | undefined> {
+    const origin = serverOrigin(readConfig().serverUrl);
+    if (!origin) return undefined;
+    try {
+      return (await this.context.secrets.get(serverPasswordKey(origin))) || undefined;
+    } catch (e) {
+      this.log.warn(
+        `Could not read the stored server password: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Asks for the password of the server in `serverUrl` (HTTP Basic auth, as OpenCode's
+   * `OPENCODE_SERVER_PASSWORD`) and keeps it in VS Code's secret storage for that origin.
+   * Never written to settings or logs. The connection is retried with it.
+   */
+  async setServerPassword(): Promise<void> {
+    const cfg = readConfig();
+    const origin = serverOrigin(cfg.serverUrl);
+    if (!origin) {
+      const pick = await vscode.window.showInformationMessage(
+        "Set opencodeSidecar.serverUrl to the server first. The OpenCode background service on this machine needs no password.",
+        "Open Settings",
+      );
+      if (pick)
+        await vscode.commands.executeCommand("workbench.action.openSettings", `${CONFIG_SECTION}.serverUrl`);
+      return;
+    }
+    const user = cfg.serverUsername.trim() || DEFAULT_USERNAME;
+    const had = !!(await this.storedServerPassword());
+    const value = await vscode.window.showInputBox({
+      title: `Password for ${origin}`,
+      prompt: `Sent to this server only, as HTTP Basic auth for "${user}" (OpenCode's OPENCODE_SERVER_PASSWORD). Kept in VS Code's secret storage.`,
+      placeHolder: had ? "A password is stored. Type a new one to replace it." : "Server password",
+      password: true,
+      ignoreFocusOut: true,
+    });
+    if (!value) return;
+    await this.context.secrets.store(serverPasswordKey(origin), value);
+    this.log.info(`Stored a server password for ${origin}`);
+    // secrets.onDidChange reconnects; reconnect here too in case the value did not change.
+    await this.reconnect();
+  }
+
+  /** Forgets the password stored for the server in `serverUrl`. */
+  async clearServerPassword(): Promise<void> {
+    const origin = serverOrigin(readConfig().serverUrl);
+    if (!origin || !(await this.storedServerPassword())) {
+      void vscode.window.showInformationMessage(
+        "No server password is stored for the server in Sidecar's settings.",
+      );
+      return;
+    }
+    await this.context.secrets.delete(serverPasswordKey(origin));
+    this.log.info(`Forgot the server password for ${origin}`);
+    void vscode.window.showInformationMessage(`Forgot the password for ${origin}.`);
+    await this.reconnect();
+  }
+
   /**
    * Runs OpenCode's own sign-in (`opencode auth login`) in a VS Code terminal. The extension
    * never sees the credentials: OpenCode stores them. "account" uses the OpenCode Console
@@ -712,8 +793,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (target.method?.id) args.push("--method", target.method.id);
     }
     // A server chosen in settings is used for the login too; otherwise the background service.
-    if (readConfig().serverUrl.trim() && this.connection.kind === "connected")
+    // OpenCode's CLI reads the server's password from its environment.
+    let env: Record<string, string> | undefined;
+    if (readConfig().serverUrl.trim() && this.connection.kind === "connected") {
       args.push("--server", this.connection.url);
+      const password = await this.storedServerPassword();
+      if (password) env = { OPENCODE_SERVER_PASSWORD: password, OPENCODE_PASSWORD: password };
+    }
     this.log.info(`Starting sign-in: opencode ${args.join(" ")}`);
     const terminal = vscode.window.createTerminal({
       name:
@@ -724,6 +810,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             : `OpenCode: ${target.integration.name}`,
       shellPath: cli.path,
       shellArgs: args,
+      env,
       iconPath: new vscode.ThemeIcon("account"),
       message: "Sign in using OpenCode. Sidecar never sees or stores your password or keys.",
     });
@@ -1462,6 +1549,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return this.reloadProviders();
       case "checkSetup":
         return this.checkSetup();
+      case "setServerPassword":
+        return this.setServerPassword();
       case "refreshConnection":
         if (this.signInState === "cancelled" || this.signInState === "failed") this.signInState = "idle";
         return this.refreshConnection();

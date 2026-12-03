@@ -5,6 +5,8 @@ import type { BudgetLevel, BudgetLimits } from "../shared/model";
 export interface SidebarConfig {
   executablePath: string;
   serverUrl: string;
+  /** HTTP Basic username for the server in `serverUrl`; empty means OpenCode's `opencode`. */
+  serverUsername: string;
   allowRemoteServer: boolean;
   defaultModel: string;
   defaultAgent: string;
@@ -67,6 +69,7 @@ export function readConfig(): SidebarConfig {
   return {
     executablePath: c.get<string>("executablePath", ""),
     serverUrl: c.get<string>("serverUrl", ""),
+    serverUsername: c.get<string>("serverUsername", ""),
     allowRemoteServer: c.get<boolean>("allowRemoteServer", false),
     defaultModel: c.get<string>("defaultModel", ""),
     defaultAgent: c.get<string>("defaultAgent", ""),

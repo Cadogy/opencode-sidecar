@@ -345,6 +345,8 @@ export type WebviewMessage =
   | { type: "signIn" }
   | { type: "connectProvider" }
   | { type: "refreshConnection" }
+  /** Ask for the password of the server in `serverUrl` (kept in VS Code's secret storage). */
+  | { type: "setServerPassword" }
   | { type: "openFolder" }
   | { type: "openOfficial"; link: OfficialLink }
   | { type: "dismissSignInHint" }
@@ -631,6 +633,7 @@ const VALIDATORS: Record<WebviewMessage["type"], Validator> = {
   signIn: () => true,
   connectProvider: () => true,
   refreshConnection: () => true,
+  setServerPassword: () => true,
   openFolder: () => true,
   openOfficial: (m) => typeof m.link === "string" && (OFFICIAL_LINKS as string[]).includes(m.link),
   dismissSignInHint: () => true,

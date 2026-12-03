@@ -9,6 +9,11 @@
 //
 // The password is held in memory only for the lifetime of the connection. It is
 // never written to extension storage, settings or logs.
+//
+// A server chosen in `opencodeSidecar.serverUrl` (for example a remote `opencode serve`
+// started with `OPENCODE_SERVER_PASSWORD`) can need its own password. The user stores it
+// with "Sidecar: Set Server Password…" in VS Code's secret storage, keyed by the server's
+// origin, so it is only ever sent to the server it was entered for.
 
 import { execFile } from "node:child_process";
 import * as os from "node:os";
@@ -54,8 +59,29 @@ export function parseRegistration(text: string | undefined): ServiceRegistration
   }
 }
 
-export function basicAuth(password: string): string {
-  return "Basic " + Buffer.from("opencode:" + password).toString("base64");
+/** The username OpenCode's own clients send (its server checks only the password). */
+export const DEFAULT_USERNAME = "opencode";
+
+export function basicAuth(password: string, username = DEFAULT_USERNAME): string {
+  return "Basic " + Buffer.from(`${username || DEFAULT_USERNAME}:${password}`).toString("base64");
+}
+
+/** The origin a stored server password belongs to, or null for a URL that is not http(s). */
+export function serverOrigin(raw: string): string | null {
+  try {
+    const u = new URL(connectableUrl(raw.trim()));
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Credentials for the server in `opencodeSidecar.serverUrl`. */
+export interface ServerCredentials {
+  /** HTTP Basic username; empty means OpenCode's default, `opencode`. */
+  username?: string;
+  /** The password stored for the server's origin, if any. */
+  password?: string;
 }
 
 export function isLoopbackUrl(raw: string): boolean {
@@ -125,7 +151,13 @@ async function probe(
     };
   }
   if (res.status === 401)
-    return { ok: false, reason: "unauthorized", detail: `${endpoint.url} rejected the credentials` };
+    return {
+      ok: false,
+      reason: "unauthorized",
+      detail: endpoint.authorization
+        ? `${endpoint.url} rejected the password`
+        : `${endpoint.url} requires a password`,
+    };
   if (!res.ok)
     return { ok: false, reason: "not-responding", detail: `${endpoint.url} answered HTTP ${res.status}` };
   let info: Record<string, unknown>;
@@ -150,7 +182,7 @@ async function probe(
 }
 
 export async function discoverServer(
-  settings: { serverUrl: string; allowRemote: boolean },
+  settings: { serverUrl: string; allowRemote: boolean; credentials?: ServerCredentials },
   deps: DiscoveryDeps,
 ): Promise<DiscoveryOutcome> {
   const registered = parseRegistration(await deps.readFile(serviceFilePath(deps.env, deps.home)));
@@ -173,10 +205,15 @@ export async function discoverServer(
           "opencodeSidecar.serverUrl is not a loopback address. Enable opencodeSidecar.allowRemoteServer to use it.",
       };
     }
+    // A password the user stored for this server wins; then the local service's own one
+    // (only for its origin); then the variables OpenCode's own CLI reads for `--server`.
+    const user = settings.credentials?.username?.trim() || DEFAULT_USERNAME;
+    const envPassword = deps.env?.OPENCODE_SERVER_PASSWORD || deps.env?.OPENCODE_PASSWORD;
     let authorization: string | undefined;
-    if (registration?.password && sameOrigin(registration.url, configured))
+    if (settings.credentials?.password) authorization = basicAuth(settings.credentials.password, user);
+    else if (registration?.password && sameOrigin(registration.url, configured))
       authorization = basicAuth(registration.password);
-    else if (deps.env?.OPENCODE_SERVER_PASSWORD) authorization = basicAuth(deps.env.OPENCODE_SERVER_PASSWORD);
+    else if (envPassword) authorization = basicAuth(envPassword, user);
     const outcome = await probe({ url: configured, authorization }, deps.fetch);
     return outcome.ok ? { ...outcome, source: "setting" } : outcome;
   }

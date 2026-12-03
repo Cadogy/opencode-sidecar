@@ -7,6 +7,7 @@ import {
   discoverServer,
   isLoopbackUrl,
   parseRegistration,
+  serverOrigin,
   serviceFilePath,
 } from "../src/opencode/service";
 
@@ -146,6 +147,62 @@ describe("server discovery", () => {
     const d = deps(REG, { status: 200, body: { version: "x", pid: 1 } });
     const r = await discoverServer({ serverUrl: "http://127.0.0.1:49374/", allowRemote: false }, d.deps);
     assert.ok(r.ok && r.endpoint.authorization === basicAuth("pw"));
+  });
+
+  it("sends a stored password to a remote server (#6), with OpenCode's username by default", async () => {
+    const d = deps(REG, { status: 200, body: { version: "x" } });
+    const remote = "https://oc.example.com:4096";
+    const r = await discoverServer(
+      { serverUrl: remote, allowRemote: true, credentials: { password: "s3cret" } },
+      d.deps,
+    );
+    assert.ok(r.ok && r.source === "setting");
+    assert.equal(d.seen[0].auth, "Basic " + Buffer.from("opencode:s3cret").toString("base64"));
+    // A proxy in front of the server can expect another username.
+    const d2 = deps(REG, { status: 200, body: { version: "x" } });
+    await discoverServer(
+      { serverUrl: remote, allowRemote: true, credentials: { username: " alice ", password: "s3cret" } },
+      d2.deps,
+    );
+    assert.equal(d2.seen[0].auth, "Basic " + Buffer.from("alice:s3cret").toString("base64"));
+  });
+
+  it("prefers the stored password, then the service's own, then OpenCode's environment variables", async () => {
+    const local = "http://127.0.0.1:49374";
+    const stored = deps(REG, { status: 200, body: { version: "x" } });
+    await discoverServer(
+      { serverUrl: local, allowRemote: false, credentials: { password: "mine" } },
+      stored.deps,
+    );
+    assert.equal(stored.seen[0].auth, basicAuth("mine"));
+    const env = deps(undefined, { status: 200, body: { version: "x" } });
+    env.deps.env = { OPENCODE_PASSWORD: "from-env" };
+    await discoverServer({ serverUrl: local, allowRemote: false }, env.deps);
+    assert.equal(env.seen[0].auth, basicAuth("from-env"));
+    env.deps.env = { OPENCODE_SERVER_PASSWORD: "server-env", OPENCODE_PASSWORD: "from-env" };
+    await discoverServer({ serverUrl: local, allowRemote: false }, env.deps);
+    assert.equal(env.seen[1].auth, basicAuth("server-env"));
+  });
+
+  it("tells a missing password from a rejected one", async () => {
+    const none = await discoverServer(
+      { serverUrl: "http://127.0.0.1:5000", allowRemote: false },
+      deps(undefined, { status: 401 }).deps,
+    );
+    assert.ok(!none.ok && none.reason === "unauthorized" && /requires a password/.test(none.detail));
+    const wrong = await discoverServer(
+      { serverUrl: "http://127.0.0.1:5000", allowRemote: false, credentials: { password: "x" } },
+      deps(undefined, { status: 401 }).deps,
+    );
+    assert.ok(!wrong.ok && wrong.reason === "unauthorized" && /rejected the password/.test(wrong.detail));
+  });
+
+  it("keys a stored password by the server's origin", () => {
+    assert.equal(serverOrigin("https://oc.example.com:4096/some/path"), "https://oc.example.com:4096");
+    assert.equal(serverOrigin(" http://0.0.0.0:4096 "), "http://127.0.0.1:4096");
+    assert.equal(serverOrigin(""), null);
+    assert.equal(serverOrigin("ftp://example.com"), null);
+    assert.equal(serverOrigin("not a url"), null);
   });
 
   it("recognizes loopback URLs", () => {

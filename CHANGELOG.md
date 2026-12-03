@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A password for a remote OpenCode server.** **Sidecar: Set Server Password…** stores the password of the server in `opencodeSidecar.serverUrl` (OpenCode's `OPENCODE_SERVER_PASSWORD`) in VS Code's secret storage for that server's address only, and sends it as HTTP Basic auth like OpenCode's own clients. When the server answers that it needs a password, the setup screen says so and offers **Set password…**; a wrong one reads "rejected the password". **Sidecar: Forget Server Password** removes it, `opencodeSidecar.serverUsername` changes the username for a proxy that expects another, `OPENCODE_PASSWORD` is read like `OPENCODE_SERVER_PASSWORD`, and Sign in passes the password on to OpenCode's CLI. ([#6](https://github.com/Cadogy/opencode-sidecar/issues/6))
+
 ## 0.2.0 (2026-11-27)
 
 Review the agent's changes hunk by hunk, approval modes, several sessions at once, side questions, goals, and panels for providers, agents, MCP servers and project instructions.

@@ -6331,11 +6331,18 @@ function renderOnboarding(s: ViewState): HTMLElement {
     case "error":
       title = "Could not connect to OpenCode";
       body = [conn.kind === "error" ? conn.message : "OpenCode did not respond."];
+      if (conn.kind === "error" && conn.auth)
+        body.push(
+          "Enter the password the server was started with (OPENCODE_SERVER_PASSWORD). It is kept in VS Code's secret storage for this server.",
+        );
       actions = [
-        actionBtn("Retry", { type: "retry" }, true, "onb-check"),
+        conn.kind === "error" && conn.auth
+          ? actionBtn("Set password…", { type: "setServerPassword" }, true, "onb-server-password")
+          : null,
+        actionBtn("Retry", { type: "retry" }, !(conn.kind === "error" && conn.auth), "onb-check"),
         actionBtn("Check setup", { type: "checkSetup" }, false, "onb-check-setup"),
         actionBtn("Show Logs", { type: "showLogs" }),
-      ];
+      ].filter((x): x is HTMLElement => !!x);
       break;
     case "no-folder":
       title = "Open a project to start coding";

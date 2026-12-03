@@ -152,6 +152,8 @@ On Windows and Linux, add your own shortcut for `opencodeSidecar.focusChat` (Ctr
 | Sidecar: Focus Chat                         | Reveal the chat and focus the message box                        |
 | Sidecar: Refresh Connection                 | Re-check OpenCode, account, providers, models and agents         |
 | Sidecar: Sign in to OpenCode                | Run OpenCode's own sign-in in a terminal                         |
+| Sidecar: Set Server Password…               | Store the password of the server in `serverUrl` (secret storage) |
+| Sidecar: Forget Server Password             | Delete the stored password of the server in `serverUrl`          |
 | Sidecar: Manage Agents                      | Open the Agents panel                                            |
 | Sidecar: Import Roo Code Modes as Agents    | Preview the folder's and global Roo Code / Kilo Code modes       |
 | Sidecar: Manage Providers                   | Open the Providers panel                                         |
@@ -178,6 +180,7 @@ On Windows and Linux, add your own shortcut for `opencodeSidecar.focusChat` (Ctr
 | -------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `opencodeSidecar.executablePath`                   | empty      | Path to `opencode`; empty searches `PATH` and common install locations.                                                                     |
 | `opencodeSidecar.serverUrl`                        | empty      | Use a specific OpenCode server instead of the local background service.                                                                     |
+| `opencodeSidecar.serverUsername`                   | empty      | Username sent with the server's password; empty means `opencode`, as OpenCode's own clients send. Only for a proxy that expects another.    |
 | `opencodeSidecar.allowRemoteServer`                | `false`    | Allow `serverUrl` to point at a non-loopback host.                                                                                          |
 | `opencodeSidecar.defaultModel`                     | empty      | `providerID/modelID` to preselect for new workspaces.                                                                                       |
 | `opencodeSidecar.defaultAgent`                     | empty      | Agent to preselect, such as `build` or `plan`.                                                                                              |
@@ -201,7 +204,7 @@ On Windows and Linux, add your own shortcut for `opencodeSidecar.focusChat` (Ctr
 ## Privacy and security
 
 - Sidecar talks only to **your local OpenCode service** (loopback unless you allow a remote server). It has **no telemetry** and no service of its own.
-- **Sidecar stores no credentials.** Sign-in and providers are handled by OpenCode: a key you type in the Providers panel's masked box goes straight to OpenCode and is never kept or logged by Sidecar. The local service password stays in memory.
+- **Sidecar stores no provider credentials.** Sign-in and providers are handled by OpenCode: a key you type in the Providers panel's masked box goes straight to OpenCode and is never kept or logged by Sidecar. The local service password stays in memory. The one secret Sidecar keeps is a password you set with **Sidecar: Set Server Password…** for a server in `serverUrl`: it is in VS Code's secret storage (your OS keychain), stored for that server's address only, and sent only to it.
 - **Workspace content is sent only when you attach or `@`-mention it**, or when the agent reads it through OpenCode's tools under OpenCode's permission rules. Pasted images go to OpenCode with the prompt and nowhere else.
 - Sidecar approves nothing by itself: only an approval mode or permission rule you set lets an action run without asking, and Auto still blocks destructive commands. The view runs under a strict content security policy, and every message from it is validated. Logs leave out prompts and file contents and redact secrets.
 - Bookmarks (a short excerpt and its session title) are stored locally in VS Code's workspace storage.

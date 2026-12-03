@@ -28,6 +28,10 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand(FOCUS_COMMAND, () => provider.focus()),
     vscode.commands.registerCommand("opencodeSidecar.refreshConnection", () => provider.refreshConnection()),
     vscode.commands.registerCommand("opencodeSidecar.signIn", () => provider.signIn("account")),
+    vscode.commands.registerCommand("opencodeSidecar.setServerPassword", () => provider.setServerPassword()),
+    vscode.commands.registerCommand("opencodeSidecar.clearServerPassword", () =>
+      provider.clearServerPassword(),
+    ),
     vscode.commands.registerCommand("opencodeSidecar.manageProviders", () => provider.showProviders()),
     vscode.commands.registerCommand("opencodeSidecar.manageAgents", () => provider.showAgents()),
     vscode.commands.registerCommand("opencodeSidecar.importModes", () => provider.showAgents(true)),
