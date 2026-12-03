@@ -136,6 +136,8 @@ export interface ViewState {
   strip: StripTab[];
   /** The approval mode badge and the permission rules editor. */
   approval: ApprovalView;
+  /** Starred models (`provider/model` keys), shown first in the model menu; kept across windows. */
+  favoriteModels?: string[];
 }
 
 /** Official OpenCode pages the webview may ask the host to open (keys, never URLs). */
@@ -295,6 +297,8 @@ export type WebviewMessage =
   | { type: "closeStripTab"; id: string }
   | { type: "refreshSessions" }
   | { type: "selectModel"; key: string }
+  /** Star or unstar a model in the model menu. */
+  | { type: "toggleFavoriteModel"; key: string }
   | { type: "selectAgent"; id: string }
   | { type: "selectRoot"; path: string }
   | { type: "addCurrentFile" }
@@ -582,6 +586,7 @@ const VALIDATORS: Record<WebviewMessage["type"], Validator> = {
   closeStripTab: (m) => isStr(m.id),
   refreshSessions: () => true,
   selectModel: (m) => isStr(m.key),
+  toggleFavoriteModel: (m) => isStr(m.key, 500),
   selectAgent: (m) => isStr(m.id),
   selectRoot: (m) => isStr(m.path, 4096),
   addCurrentFile: () => true,

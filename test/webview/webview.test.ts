@@ -245,6 +245,92 @@ describe(
       assert.equal(await page.$eval("textarea", (t) => (t as HTMLTextAreaElement).value), "");
     });
 
+    it("searches models by name, provider or id, and stars favorites to the top (#5)", async () => {
+      const shownModels = () =>
+        page.$$eval('[data-testid="menu"] [data-testid="model-option"]', (els) =>
+          els
+            .filter((e) => !(e as HTMLElement).hidden && !(e.parentElement as HTMLElement).hidden)
+            .map((e) => e.querySelector(".menu-label")!.textContent),
+        );
+      await page.click('[data-testid="model-pill"]');
+      assert.equal(
+        await page.evaluate(() => (document.activeElement as HTMLElement).dataset.testid),
+        "menu-filter",
+        "the search field has focus",
+      );
+      await page.keyboard.type("luna");
+      assert.deepEqual(await shownModels(), ["GPT 6 Luna"]);
+      // Every word matches somewhere: the provider and the name.
+      await page.$eval('[data-testid="menu-filter"]', (f) => ((f as HTMLInputElement).value = ""));
+      await page.keyboard.type("go qwen");
+      assert.deepEqual(await shownModels(), ["Qwen3.7 Plus"]);
+      // By id too; Enter picks the first match.
+      await page.$eval('[data-testid="menu-filter"]', (f) => ((f as HTMLInputElement).value = ""));
+      await page.keyboard.type("kimi-k2.7");
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await lastSent("selectModel"), {
+        type: "selectModel",
+        key: "opencode-go/kimi-k2.7-code",
+      });
+
+      // The star flips in place and the menu stays open.
+      await page.click('[data-testid="model-pill"]');
+      const stars = await page.$$('[data-testid="menu"] [data-testid="menu-star"]');
+      assert.equal(stars.length, 3);
+      await stars[2].click();
+      assert.deepEqual(await lastSent("toggleFavoriteModel"), {
+        type: "toggleFavoriteModel",
+        key: "opencode/gpt-6-luna",
+      });
+      assert.ok(await page.$('[data-testid="menu"]'), "still open");
+      assert.equal(await stars[2].evaluate((b) => b.getAttribute("aria-pressed")), "true");
+      await page.keyboard.press("Escape");
+
+      // Favorites come first, named with their provider, and leave their group.
+      await host({ type: "state", state: baseState({ favoriteModels: ["opencode/gpt-6-luna"] }) });
+      await page.click('[data-testid="model-pill"]');
+      const layout = await page.$$eval('[data-testid="menu"] .menu-list > *', (els) =>
+        els.map((e) =>
+          e.classList.contains("menu-h") ? `# ${e.textContent}` : e.querySelector(".menu-label")?.textContent,
+        ),
+      );
+      assert.deepEqual(layout, [
+        "# Favorites",
+        "GPT 6 Luna",
+        "# OpenCode Go",
+        "Kimi K2.7 Code",
+        "Qwen3.7 Plus",
+      ]);
+      assert.match(
+        await text('[data-testid="menu"] .menu-row .menu-sub'),
+        /Personal \/ OpenCode · 400k context/,
+      );
+      // Keyboard: Arrow Down to the selected model, Home to the favorite, Arrow Right to its
+      // star, Enter unstars it.
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Home");
+      await page.keyboard.press("ArrowRight");
+      assert.equal(
+        await page.evaluate(() => (document.activeElement as HTMLElement).dataset.testid),
+        "menu-star",
+      );
+      await clearSent();
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await lastSent("toggleFavoriteModel"), {
+        type: "toggleFavoriteModel",
+        key: "opencode/gpt-6-luna",
+      });
+      // Searching hides the Favorites heading when no favorite matches.
+      await page.click('[data-testid="menu-filter"]');
+      await page.keyboard.type("qwen");
+      assert.deepEqual(
+        await page.$$eval('[data-testid="menu"] .menu-h', (els) =>
+          els.filter((e) => !(e as HTMLElement).hidden).map((e) => e.textContent),
+        ),
+        ["OpenCode Go"],
+      );
+    });
+
     it("offers Set password when the server asks for one (#6)", async () => {
       const onboarding = {
         stage: "error" as const,
@@ -523,7 +609,13 @@ describe(
       assert.notEqual(menu.background, "rgba(0, 0, 0, 0)", "menu has its own raised surface");
       const focused = () =>
         page.evaluate(() => document.activeElement?.querySelector(".menu-label")?.textContent);
-      assert.equal(await focused(), "Kimi K2.7 Code", "focus starts on the selected model");
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        "menu-filter",
+        "focus starts in the model search",
+      );
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await focused(), "Kimi K2.7 Code", "Arrow Down goes to the selected model");
       await page.keyboard.press("ArrowDown");
       assert.equal(await focused(), "Qwen3.7 Plus");
       await page.keyboard.press("Enter");

@@ -234,6 +234,7 @@ const ICON_PATHS: Record<string, string[]> = {
   plug: ["M6 2.5v3M10 2.5v3", "M4.5 5.5h7v2.5a3.5 3.5 0 0 1-7 0z", "M8 11.5v2"],
   check: ["M3 8.5l3.2 3.2L13 4.8"],
   search: ["M11.5 7a4.5 4.5 0 1 1-9 0a4.5 4.5 0 1 1 9 0", "M10.3 10.3L14 14"],
+  star: ["M8 2.3l1.7 3.5 3.8.55-2.75 2.7.65 3.8L8 11.05l-3.4 1.8.65-3.8L2.5 6.35l3.8-.55z"],
   file: ["M4 2.5h5l3 3v8a.5.5 0 0 1-.5.5h-7.5a.5.5 0 0 1-.5-.5v-10.5a.5.5 0 0 1 .5-.5z", "M9 2.5v3h3"],
   selection: ["M3 4h10M3 8h6M3 12h8", "F:M12 9.5h1.5v4H12z"],
   folder: ["M2.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"],
@@ -1310,6 +1311,10 @@ interface MenuEntry {
   share?: number;
   /** meter: shown in the warning colour. */
   warn?: boolean;
+  /** More words the filter matches (an item's provider, its id), not shown. */
+  find?: string;
+  /** item: a star button at the row's end that flips in place (the menu stays open). */
+  star?: { on: boolean; label: string; onToggle: () => void };
 }
 
 interface MenuOptions {
@@ -1570,7 +1575,7 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
           disabled: e.disabled,
           tabindex: "-1",
           "data-testid": e.testid,
-          "data-find": [e.label, e.detail, e.sub].filter(Boolean).join(" ").toLowerCase(),
+          "data-find": [e.label, e.detail, e.sub, e.find].filter(Boolean).join(" ").toLowerCase(),
           onclick: () => {
             closeMenu(true);
             e.onPick?.();
@@ -1587,7 +1592,50 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
         e.detail ? h("span", { className: "k" }, e.detail) : null,
       );
       items.push(b);
-      into.append(b);
+      if (!e.star) {
+        into.append(b);
+        return;
+      }
+      // The star is a button of its own beside the item (buttons cannot nest). Arrow Right
+      // reaches it from the item and Arrow Left goes back.
+      const st = e.star;
+      let on = st.on;
+      const starBtn = h(
+        "button",
+        {
+          className: "menu-star" + (on ? " on" : ""),
+          tabindex: "-1",
+          "aria-pressed": String(on),
+          "aria-label": st.label,
+          "data-tip": on ? "Remove from favorites" : "Add to favorites",
+          "data-testid": "menu-star",
+          onclick: (ev: Event) => {
+            ev.stopPropagation();
+            on = !on;
+            starBtn.classList.toggle("on", on);
+            starBtn.setAttribute("aria-pressed", String(on));
+            starBtn.dataset.tip = on ? "Remove from favorites" : "Add to favorites";
+            st.onToggle();
+          },
+          onkeydown: (ev: Event) => {
+            const k = (ev as KeyboardEvent).key;
+            if (k === "ArrowLeft") {
+              ev.preventDefault();
+              ev.stopPropagation();
+              b.focus();
+            } else if (k === "ArrowUp" || k === "ArrowDown") b.focus(); // the menu then moves on
+          },
+        },
+        icon("star"),
+      );
+      b.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          starBtn.focus();
+        }
+      });
+      into.append(h("div", { className: "menu-row" + (e.checked ? " sel" : "") }, b, starBtn));
     }
   };
   for (const e of entries) build(e, list);
@@ -1627,7 +1675,13 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
   };
   filter?.addEventListener("input", () => {
     const q = filter.value.trim().toLowerCase();
-    for (const it of items) it.hidden = !!q && !(it.dataset.find ?? "").includes(q);
+    // Every word must match, in any order ("sonnet anthropic").
+    const words = q.split(/\s+/).filter(Boolean);
+    for (const it of items) {
+      const find = it.dataset.find ?? "";
+      it.hidden = words.some((w) => !find.includes(w));
+      if (it.parentElement?.classList.contains("menu-row")) it.parentElement.hidden = it.hidden;
+    }
     // Headings, notes and separators show only around matching items.
     let headingEl: HTMLElement | null = null;
     let any = false;
@@ -1636,7 +1690,7 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
         if (headingEl) headingEl.hidden = !any;
         headingEl = child;
         any = false;
-      } else if (child.classList.contains("menu-item")) {
+      } else if (child.classList.contains("menu-item") || child.classList.contains("menu-row")) {
         if (!child.hidden) any = true;
       } else child.hidden = !!q;
     }
@@ -1645,7 +1699,10 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
   filter?.addEventListener("keydown", (e) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      focus(0);
+      // With nothing typed, start from the selected entry (the model in use), as without a filter.
+      const v = visible();
+      const at = filter.value.trim() ? -1 : v.findIndex((x) => x.classList.contains("sel"));
+      focus(Math.max(at, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
       visible()[0]?.click();
@@ -1685,9 +1742,11 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
       window.removeEventListener("blur", onResize);
     },
   };
-  if (filter) filter.focus();
-  else {
-    const sel = items.find((i) => i.classList.contains("sel") && !(i as HTMLButtonElement).disabled);
+  const sel = items.find((i) => i.classList.contains("sel") && !(i as HTMLButtonElement).disabled);
+  if (filter) {
+    filter.focus();
+    sel?.scrollIntoView({ block: "nearest" });
+  } else {
     (sel ?? visible()[0] ?? menu).focus();
     (sel ?? visible()[0])?.scrollIntoView({ block: "nearest" });
   }
@@ -2442,25 +2501,47 @@ function agentsMenu(): MenuEntry[] {
     );
 }
 
-/** Models grouped by provider (they scroll); the session's usage when the clock is off. */
+/**
+ * Starred models first, then the rest grouped by provider (they scroll); the filter at the
+ * top searches names, providers and ids. The session's usage when the clock is off.
+ */
 function modelMenu(): MenuEntry[] {
   const s = state;
   if (!s) return [];
   const out: MenuEntry[] = [];
   const models = s.models ?? [];
+  const favs = new Set(s.favoriteModels ?? []);
+  const entry = (m: ModelOption, starred: boolean) => {
+    const ctx = m.contextLimit ? `${formatTokens(m.contextLimit)} context` : "Context size not reported";
+    return item(m.name, () => send({ type: "selectModel", key: m.key }), {
+      checked: m.key === s.selectedModel,
+      // A favorite is out of its provider's group, so it names the provider.
+      sub: starred ? `${m.providerName} · ${ctx}` : ctx,
+      find: `${m.providerName} ${m.key}`,
+      testid: "model-option",
+      star: {
+        on: starred,
+        label: `Favorite ${m.name}`,
+        onToggle: () => send({ type: "toggleFavoriteModel", key: m.key }),
+      },
+    });
+  };
+  // In the order they were starred.
+  const starred = (s.favoriteModels ?? [])
+    .map((k) => models.find((m) => m.key === k))
+    .filter((m): m is ModelOption => !!m);
+  if (starred.length) {
+    out.push(heading("Favorites"));
+    for (const m of starred) out.push(entry(m, true));
+  }
   let provider = "";
   for (const m of models) {
+    if (favs.has(m.key)) continue;
     if (m.providerName !== provider) {
       provider = m.providerName;
       out.push(heading(provider));
     }
-    out.push(
-      item(m.name, () => send({ type: "selectModel", key: m.key }), {
-        checked: m.key === s.selectedModel,
-        sub: m.contextLimit ? `${formatTokens(m.contextLimit)} context` : "Context size not reported",
-        testid: "model-option",
-      }),
-    );
+    out.push(entry(m, false));
   }
   if (!models.length) out.push(note(modelPlaceholder(s)));
   // Usage lives behind the context ring and the clock; without either it stays here.
@@ -4686,6 +4767,7 @@ function modelMenuOptions(): MenuOptions {
   return {
     width: "box",
     title: "Select a model",
+    filter: "Search models…",
     maxHeight: 320,
     footer: [
       ...modelSliders(),

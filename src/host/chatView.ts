@@ -80,6 +80,9 @@ const HINT_KEY = "opencodeSidecar.placementHintDismissed";
 /** Bookmarked answers, per workspace (OpenCode has no bookmark store). */
 const BOOKMARKS_KEY = "opencodeSidecar.bookmarks";
 const MAX_BOOKMARKS = 200;
+/** Starred models (`provider/model`), across workspaces. */
+const FAVORITE_MODELS_KEY = "opencodeSidecar.favoriteModels";
+const MAX_FAVORITE_MODELS = 100;
 /** Secret storage key of the password for a server in `serverUrl`, per origin. */
 const serverPasswordKey = (origin: string) => `opencodeSidecar.serverPassword:${origin}`;
 const SIGN_IN_HINT_KEY = "opencodeSidecar.signInHintDismissed";
@@ -197,6 +200,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.statusItem.command = FOCUS_COMMAND;
     this.disposables.push(this.statusItem);
     this.updateStatusBar(null);
+    // Starred models follow the user to other machines with Settings Sync.
+    context.globalState.setKeysForSync([FAVORITE_MODELS_KEY]);
     this.disposables.push(
       context.secrets.onDidChange((e) => {
         const origin = serverOrigin(readConfig().serverUrl);
@@ -387,6 +392,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       agents: c?.agents ?? null,
       selectedModel: c?.selectedModel ?? null,
       selectedAgent: c?.selectedAgent ?? null,
+      favoriteModels: this.favoriteModels(),
       sessions: c?.displaySessions() ?? [],
       currentSession: c?.current ? { id: c.current.id, title: c.currentTitle() ?? "Untitled session" } : null,
       busy: c?.busy ?? false,
@@ -698,6 +704,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // Nothing answered: the service probably went away, so rediscover it.
     if (this.controller === c && c.directory && c.models === null && c.account === null)
       await this.reconnect();
+  }
+
+  /** Starred models, in the order they were starred; anything malformed is dropped. */
+  private favoriteModels(): string[] {
+    const raw = this.context.globalState.get<unknown>(FAVORITE_MODELS_KEY, []);
+    return Array.isArray(raw) ? raw.filter((k): k is string => typeof k === "string" && k.length > 0) : [];
   }
 
   /** The password stored for the server in `serverUrl`; undefined without one (or without a URL). */
@@ -1381,6 +1393,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return c?.refreshSessions();
       case "selectModel":
         return c?.selectModel(msg.key);
+      case "toggleFavoriteModel": {
+        const favs = this.favoriteModels();
+        const next = favs.includes(msg.key)
+          ? favs.filter((k) => k !== msg.key)
+          : [...favs, msg.key].slice(-MAX_FAVORITE_MODELS);
+        await this.context.globalState.update(FAVORITE_MODELS_KEY, next);
+        this.postState();
+        return;
+      }
       case "selectAgent":
         return c?.selectAgent(msg.id);
       case "selectRoot":

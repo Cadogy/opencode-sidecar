@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Search and star models.** The model menu has a search field matching names, providers and ids (every word, in any order), and a star on each row: starred models sit under **Favorites** at the top, kept across restarts and synced with Settings Sync. Arrow Down from the empty search goes to the model in use; Arrow Right reaches a row's star. ([#5](https://github.com/Cadogy/opencode-sidecar/issues/5))
 - **A password for a remote OpenCode server.** **Sidecar: Set Server Password…** stores the password of the server in `opencodeSidecar.serverUrl` (OpenCode's `OPENCODE_SERVER_PASSWORD`) in VS Code's secret storage for that server's address only, and sends it as HTTP Basic auth like OpenCode's own clients. When the server answers that it needs a password, the setup screen says so and offers **Set password…**; a wrong one reads "rejected the password". **Sidecar: Forget Server Password** removes it, `opencodeSidecar.serverUsername` changes the username for a proxy that expects another, `OPENCODE_PASSWORD` is read like `OPENCODE_SERVER_PASSWORD`, and Sign in passes the password on to OpenCode's CLI. ([#6](https://github.com/Cadogy/opencode-sidecar/issues/6))
 
 ## 0.2.0 (2026-11-27)

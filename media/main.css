@@ -2537,6 +2537,62 @@ kbd {
   flex: none;
   color: var(--vscode-foreground);
 }
+/* An item with a star (the model menu): the star sits at the row's end, shown on hover or
+   focus, and always once it is on. */
+.menu-row {
+  display: flex;
+  align-items: stretch;
+  border-radius: 4px;
+}
+.menu-row > .menu-item {
+  flex: 1;
+}
+.menu-row:hover > .menu-item:not(:disabled) {
+  background: var(--menu-hover);
+}
+.menu-row > .menu-item:focus {
+  background: var(--menu-active);
+}
+.menu-star {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  opacity: 0;
+}
+.menu-row:hover > .menu-star,
+.menu-row:focus-within > .menu-star,
+.menu-star.on {
+  opacity: 1;
+}
+.menu-star:hover {
+  color: var(--vscode-foreground);
+  background: var(--menu-hover);
+}
+.menu-star:focus {
+  outline: none;
+  background: var(--menu-active);
+}
+.menu-star:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+.menu-star.on {
+  color: var(--vscode-foreground);
+}
+.menu-star.on .i path {
+  fill: currentColor;
+}
+@media (hover: none) {
+  .menu-star {
+    opacity: 0.6;
+  }
+}
 .menu-item .md {
   width: 6px;
   height: 6px;
