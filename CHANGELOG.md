@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2026-12-03)
+
+Plan review with comments, model search and favorites, and a password for a remote OpenCode server.
 
 - **Review a plan before it is built.** Select a passage of a Plan agent's answer and click **Comment**, or comment on the whole plan from the speech bubble under it. Commented passages stay highlighted with your notes under the plan (edit or delete them), and **Send feedback** in the bar above the message box sends every comment as one message, each passage quoted above its note, plus anything typed in the box, asking the agent to revise the plan without implementing it yet. Comments are kept per session until sent or discarded. ([#4](https://github.com/Cadogy/opencode-sidecar/issues/4))
 - **Search and star models.** The model menu has a search field matching names, providers and ids (every word, in any order), and a star on each row: starred models sit under **Favorites** at the top, kept across restarts and synced with Settings Sync. Arrow Down from the empty search goes to the model in use; Arrow Right reaches a row's star. ([#5](https://github.com/Cadogy/opencode-sidecar/issues/5))
