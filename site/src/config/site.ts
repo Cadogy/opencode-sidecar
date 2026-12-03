@@ -49,6 +49,9 @@ export type ArtName =
   | "mcp"
   | "aside"
   | "goal"
+  | "plan"
+  | "favorites"
+  | "server"
 
 export const features: readonly Feature[] = [
   {
@@ -98,6 +101,24 @@ export const features: readonly Feature[] = [
     description:
       "Type @ to mention files, subagents or skills and / for commands, /goal included. Ask a side question with /btw, steer, queue, rewind or fork.",
     art: { name: "composer", anchor: "bottom" },
+  },
+  {
+    title: "Review the plan first",
+    description:
+      "Select any passage of the Plan agent's answer and comment on it. Send feedback sends every comment as one message, and the agent revises the plan before building.",
+    art: { name: "plan", anchor: "bottom" },
+  },
+  {
+    title: "Find any model, star favorites",
+    description:
+      "Search every provider's models by name, provider or id. Star the ones you use and they stay at the top, across windows and restarts.",
+    art: { name: "favorites", anchor: "bottom" },
+  },
+  {
+    title: "Your own OpenCode server",
+    description:
+      "Connect to an OpenCode server on another machine. Its password is kept in VS Code's secret storage and sent only there.",
+    art: { name: "server", anchor: "top" },
   },
   {
     title: "One timeline for the whole session",
@@ -216,6 +237,16 @@ export const faq: readonly FaqEntry[] = [
     question: "Can the agent run without asking every time?",
     answer:
       "If you choose. The badge in the header switches between Ask, Balanced (edits in the folder run, commands ask) and Auto (everything runs; destructive commands such as rm -rf or force pushes are blocked), for one session or the folder. Modes are OpenCode's own permission rules, and OpenCode's config is never changed.",
+  },
+  {
+    question: "Can I review the agent's plan before it starts coding?",
+    answer:
+      "Yes. With the Plan agent, select any passage of its plan and add a comment, or comment on the whole plan. Send feedback sends all your comments as one message, each passage quoted above its note, and asks the agent to revise the plan without implementing it yet.",
+  },
+  {
+    question: "Can I use a remote or password-protected OpenCode server?",
+    answer:
+      "Yes. Set opencodeSidecar.serverUrl to the server (and allow remote servers for another machine), then run Sidecar: Set Server Password… for a server started with OPENCODE_SERVER_PASSWORD. The password is kept in VS Code's secret storage and sent only to that server, as OpenCode's own clients send it.",
   },
   {
     question: "Does it work with my existing OpenCode sessions?",

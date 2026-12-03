@@ -1235,6 +1235,254 @@ function Goal() {
   )
 }
 
+/** The message box with the agent and model it shows. */
+function Box({ agent, model }: { agent: string; model: string }) {
+  return (
+    <div className={`${box} mx-3 mb-3`}>
+      <div className={`h-7 px-3 pt-1.5 ${muted}`}>Ask anything...</div>
+      <div className={`flex items-center gap-3 px-3 pb-2 ${muted}`}>
+        <span>+</span>
+        <span>/</span>
+        <span className="truncate">{model}</span>
+        <span className="ml-auto">{agent}</span>
+        <span className="grid size-5 place-items-center rounded-[3px] bg-[#0078d4] text-white">
+          ↑
+        </span>
+      </div>
+    </div>
+  )
+}
+
+const planSteps = [
+  "Add the users_v2 table",
+  "Backfill the rows",
+  "Switch reads to users_v2",
+] as const
+
+function Plan() {
+  return (
+    <div className="flex h-full flex-col justify-end">
+      <div className="px-3 pb-2">
+        <Step dot="idle">
+          <div>Here&apos;s the plan:</div>
+          <ol className="mt-1 space-y-0.5">
+            {planSteps.map((text, i) => (
+              <li key={text} className="flex gap-1.5">
+                <span className={muted}>{i + 1}.</span>
+                {i === 1 ? (
+                  <span className="relative">
+                    <span
+                      data-enter=""
+                      style={vars({ "--d": "150ms", "--dur": "200ms" })}
+                      className="absolute -inset-x-0.5 inset-y-0 rounded-[2px] border-b border-[#9d9d9d] bg-[#3a3d41]"
+                    />
+                    <span className="relative">{text}</span>
+                    <span
+                      data-leave=""
+                      style={vars({ "--d": "750ms" })}
+                      className="absolute top-full left-6 z-10 mt-1"
+                    >
+                      <span
+                        data-enter=""
+                        style={vars({ "--d": "300ms" })}
+                        className="block rounded-full border border-[#3c3c3c] bg-[#252526] px-2 py-px whitespace-nowrap shadow-[0_2px_8px_rgb(0_0_0/0.4)]"
+                      >
+                        <svg
+                          viewBox="0 0 16 16"
+                          className="mr-1 inline size-3 fill-none stroke-current align-[-2px]"
+                          strokeWidth="1.5"
+                          strokeLinejoin="round"
+                          strokeLinecap="round"
+                        >
+                          <path d="M2.5 3.5h11v7.5H7.5l-3 2.5V11h-2z" />
+                        </svg>
+                        Comment
+                      </span>
+                    </span>
+                  </span>
+                ) : (
+                  <span>{text}</span>
+                )}
+              </li>
+            ))}
+          </ol>
+          <div
+            data-enter=""
+            style={vars({ "--d": "850ms" })}
+            className={`${box} mt-2 px-2 py-1.5`}
+          >
+            <div
+              className={`border-l-2 border-[#3c3c3c] pl-1.5 text-[10px] ${muted}`}
+            >
+              Backfill the rows
+            </div>
+            <div className="mt-0.5">In batches of 1,000, in a transaction.</div>
+          </div>
+        </Step>
+      </div>
+      <div
+        data-enter=""
+        style={vars({ "--d": "1150ms" })}
+        className="mx-3 flex items-center gap-2 rounded-t-[3px] border-x border-t border-[#2b2b2b] bg-[#202020] px-2.5 py-1"
+      >
+        <span className="truncate">1 comment on the plan</span>
+        <span className={`ml-auto ${muted}`}>Discard</span>
+        <span className={primary}>Send feedback</span>
+      </div>
+      <Box agent="Plan" model="Kimi K2.7 Code" />
+    </div>
+  )
+}
+
+/** A model row of the menu: its name and star. */
+function ModelRow({
+  name,
+  star,
+  selected = false,
+}: {
+  name: string
+  star: ReactNode
+  selected?: boolean
+}) {
+  return (
+    <div
+      className={`flex h-[24px] items-center ${
+        selected ? "mx-1 rounded-[3px] bg-[#04395e] px-1.5" : "px-2.5"
+      }`}
+    >
+      <span className="min-w-0 flex-1 truncate">{name}</span>
+      {star}
+    </div>
+  )
+}
+
+const head = `px-2.5 text-[10px] ${muted}`
+
+function Favorites() {
+  return (
+    <div className="flex h-full flex-col justify-end">
+      <div
+        className={`${box} mx-3 mb-1.5 pt-1 pb-1.5 shadow-[0_8px_24px_rgb(0_0_0/0.45)]`}
+      >
+        <div className={`px-2.5 pb-1 ${muted}`}>Select a model</div>
+        <div className="mx-1.5 mb-1 rounded-[2px] border border-[#0078d4] bg-[#313131] px-1.5 py-0.5">
+          <span
+            data-type=""
+            style={vars({ "--d": "100ms", "--w": "4ch", "--steps": "4" })}
+            className="font-mono"
+          >
+            qwen
+          </span>
+          <span className={muted}>|</span>
+        </div>
+        <div className={head}>Favorites</div>
+        <ModelRow name="qwen3-coder-30b" star="★" />
+        <div className={head}>OpenCode Go</div>
+        <div data-leave="" style={vars({ "--d": "450ms" })}>
+          <ModelRow
+            name="Kimi K2.7 Code"
+            star={<span className={muted}>☆</span>}
+          />
+        </div>
+        <div
+          data-move=""
+          style={vars({ "--d": "550ms", "--to": "translateY(-24px)" })}
+        >
+          <ModelRow
+            selected
+            name="Qwen3.7 Plus"
+            star={
+              <Swap d={1000} from={<span className={muted}>☆</span>} to="★" />
+            }
+          />
+        </div>
+        <div data-leave="" style={vars({ "--d": "450ms" })}>
+          <div className={head}>Ollama</div>
+          <ModelRow
+            name="gpt-oss:20b"
+            star={<span className={muted}>☆</span>}
+          />
+        </div>
+      </div>
+      <Box agent="Build" model="Kimi K2.7 Code" />
+    </div>
+  )
+}
+
+function Server() {
+  return (
+    <div className="relative h-full">
+      <div
+        data-leave=""
+        style={vars({ "--d": "1350ms" })}
+        className="absolute inset-0 p-4"
+      >
+        <div className="text-[14px] font-medium">
+          Could not connect to OpenCode
+        </div>
+        <p className={`mt-1 ${muted}`}>
+          https://oc.example.dev requires a password
+        </p>
+        <p className={`mt-1 ${muted}`}>
+          Enter the password the server was started with. It is kept in VS
+          Code&apos;s secret storage for this server.
+        </p>
+        <div className="mt-2.5 flex gap-1.5">
+          <span className={`${primary} relative`}>
+            Set password…
+            <span
+              data-enter=""
+              style={vars({ "--d": "150ms", "--dur": "200ms" })}
+              className="absolute inset-0 rounded-[2px] ring-2 ring-[#4daafc]/60"
+            />
+          </span>
+          <span className={btn}>Retry</span>
+          <span className={btn}>Show Logs</span>
+        </div>
+      </div>
+      <div
+        data-enter=""
+        style={vars({ "--d": "350ms" })}
+        className="absolute inset-x-3 top-2 z-10"
+      >
+        <div
+          data-leave=""
+          style={vars({ "--d": "1250ms" })}
+          className="rounded-[4px] border border-[#454545] bg-[#252526] p-2 shadow-[0_8px_24px_rgb(0_0_0/0.5)]"
+        >
+          <div className="font-medium">Password for https://oc.example.dev</div>
+          <div className="mt-1.5 rounded-[2px] border border-[#0078d4] bg-[#313131] px-1.5 py-0.5">
+            <span
+              data-type=""
+              style={vars({ "--d": "550ms", "--w": "10ch", "--steps": "10" })}
+              className="font-mono"
+            >
+              ••••••••••
+            </span>
+          </div>
+          <div className={`mt-1 text-[10px] ${muted}`}>
+            Sent to this server only, as HTTP Basic auth. Kept in VS Code&apos;s
+            secret storage.
+          </div>
+        </div>
+      </div>
+      <div
+        data-enter=""
+        style={vars({ "--d": "1450ms" })}
+        className="absolute inset-0 flex flex-col"
+      >
+        <div className="grid flex-1 place-items-center px-6 text-center">
+          <div>
+            <div className={`${green}`}>● Connected to OpenCode 2.4.2</div>
+            <div className={`mt-1 ${muted}`}>https://oc.example.dev</div>
+          </div>
+        </div>
+        <Box agent="Build" model="Kimi K2.7 Code" />
+      </div>
+    </div>
+  )
+}
+
 const arts: Record<ArtName, () => ReactNode> = {
   timeline: Timeline,
   subagents: Subagents,
@@ -1252,6 +1500,9 @@ const arts: Record<ArtName, () => ReactNode> = {
   mcp: Mcp,
   aside: Aside,
   goal: Goal,
+  plan: Plan,
+  favorites: Favorites,
+  server: Server,
 }
 
 export function FeatureArt({ name }: { name: ArtName }) {
