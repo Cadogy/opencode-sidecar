@@ -37,7 +37,7 @@ export const guides: readonly Guide[] = [
       "Run the OpenCode agent on Ollama or LM Studio and chat with it in VS Code through Sidecar. No account or API key for the model.",
     summary:
       "OpenCode finds Ollama and LM Studio on your machine by itself. Start one, pull a model, and pick it in Sidecar's model menu. The model needs no account or API key.",
-    updated: "2026-11-27",
+    updated: "2026-12-03",
     blocks: [
       { type: "h2", text: "What you need" },
       {
@@ -83,7 +83,8 @@ export const guides: readonly Guide[] = [
         items: [
           "Click the Sidecar icon in the Activity Bar.",
           "If you started Ollama or LM Studio after Sidecar connected, run **Sidecar: Refresh Connection** from the Command Palette. It checks OpenCode's providers and models again.",
-          "Open the model menu in the message box and pick the local model. Models are listed by provider.",
+          "Open the model menu in the message box and pick the local model. Models are listed by provider; type in its search field to find one by name, provider or id, such as `ollama qwen`.",
+          "Star the models you switch between. They stay under **Favorites** at the top of the menu, across windows and restarts.",
           "To preselect it in new workspaces, set `opencodeSidecar.defaultModel` to its `providerID/modelID`, such as `ollama/qwen3:8b`.",
         ],
       },
@@ -310,6 +311,80 @@ codium --install-extension cadogy.opencode-sidecar`,
       {
         type: "p",
         text: "Press Esc in the message box or run **Sidecar: Stop** to stop the running task. Each subagent has its own **Stop**, so you can end one and let the rest carry on.",
+      },
+    ],
+  },
+  {
+    slug: "review-opencode-plan-vs-code",
+    title: "Review an OpenCode plan before it builds, in VS Code",
+    short: "Review a plan before it builds",
+    nav: "Plan review",
+    blurb: "Comment on a plan, then send feedback",
+    description:
+      "Ask OpenCode's Plan agent for a plan in Sidecar, comment on any passage of it, and send every comment back as one message to have the plan revised.",
+    summary:
+      "OpenCode's Plan agent reads your code and answers with a plan, without editing anything. In Sidecar you can comment on any passage of that plan and send all your comments back at once, so the agent revises the plan before Build implements it.",
+    updated: "2026-12-03",
+    blocks: [
+      { type: "h2", text: "Ask for a plan" },
+      {
+        type: "steps",
+        items: [
+          "Switch the agent to **Plan** with the agent switcher in the message box, or press **Shift+Tab** there (Build ↔ Plan).",
+          "Describe the change you want, as you would for Build.",
+          "The Plan agent never edits files. It reads the code and answers with its plan in the conversation; OpenCode writes no plan file unless you ask for one.",
+        ],
+      },
+      { type: "h2", text: "Comment on the plan" },
+      {
+        type: "art",
+        name: "plan",
+        caption: "Hover: comment on one step, then send the feedback.",
+      },
+      {
+        type: "steps",
+        items: [
+          "Once the agent has finished, select any passage of the plan: a step, a sentence, or several list items. A **Comment** button appears over the selection.",
+          "Click it and write what should change. **Ctrl+Enter** (or **Comment**) saves the note and **Escape** cancels it.",
+          "For a remark on the plan as a whole, click the speech bubble under the plan with nothing selected.",
+          "Add as many comments as you like before sending.",
+        ],
+      },
+      {
+        type: "list",
+        items: [
+          "Commented passages stay highlighted, and clicking a highlight takes you to its note.",
+          "The notes sit under the plan, each with its passage, and can be edited or deleted there.",
+          "A bar above the message box counts the comments waiting to be sent.",
+        ],
+      },
+      { type: "h2", text: "Send your feedback" },
+      {
+        type: "p",
+        text: "Click **Send feedback** in the bar. Sidecar sends one message with each passage quoted above your note, in the order they appear in the plan, then anything you typed in the message box (with its attachments) as more feedback. It asks the agent to revise the plan and not to start implementing yet. With two comments and a line typed in the box, the message reads:",
+      },
+      {
+        type: "code",
+        label: "The message Sidecar sends",
+        code: "I have comments on your plan:\n\n1. Add a rollback step.\n\n2. About this part:\n> Backfill the rows\n\nIn batches of 1,000, in a transaction.\n\nMore feedback:\nKeep the old table until reads have switched.\n\nPlease revise the plan to address these comments and show the updated plan. Keep the parts I did not comment on unless a change needs them updated. Do not start implementing yet.",
+      },
+      {
+        type: "p",
+        text: "**Discard** deletes the comments after asking. Comments are kept per session until you send or discard them, so switching to another session and back keeps them.",
+      },
+      { type: "h2", text: "Build it" },
+      {
+        type: "p",
+        text: "When the revised plan looks right, switch to **Build** (Shift+Tab) and ask it to implement the plan. Each change it makes then shows **Keep | Undo** in the editor; see [Review the agent's changes hunk by hunk](/guides/review-opencode-changes-vs-code).",
+      },
+      { type: "h2", text: "Good to know" },
+      {
+        type: "list",
+        items: [
+          '**Which answers.** The final answer of a turn whose last step ran on the Plan agent, or on a custom agent with "plan" in its name, such as `planner`.',
+          "**Commands stay put.** If the message box holds a `/command` or a `!command`, it stays there and the comments are sent on their own.",
+          "**While the agent works.** Feedback sent while a task runs is steered into it or queued, like any message, as the message box's switch says.",
+        ],
       },
     ],
   },
@@ -548,7 +623,7 @@ You review code changes. Point out bugs, risky edits and missing tests. Do not e
       "Connect model providers through OpenCode's own sign-in in Sidecar, read each provider's state, and find setup problems with one report.",
     summary:
       "Sidecar's Providers panel connects, signs in again or disconnects a provider through OpenCode's own sign-in, and **Check OpenCode Setup** reports in one place what a working setup needs.",
-    updated: "2026-11-27",
+    updated: "2026-12-03",
     blocks: [
       { type: "h2", text: "Open the Providers panel" },
       {
@@ -622,7 +697,99 @@ You review code changes. Point out bugs, risky edits and missing tests. Do not e
           "**OpenCode isn't running.** Click **Start OpenCode** on the setup card, which runs `opencode service start`, or set `opencodeSidecar.autoStart`.",
           "**`opencode` isn't found.** Sidecar searches `PATH` and the common install locations. Otherwise set `opencodeSidecar.executablePath` to the program.",
           "**A service bound to every interface.** A service registered at `0.0.0.0` is reached at `127.0.0.1`. To use another server, set `opencodeSidecar.serverUrl`, and `opencodeSidecar.allowRemoteServer` if it isn't on this machine.",
+          "**The server needs a password.** Run **Sidecar: Set Server Password…**; see [Connect to a remote or password-protected server](/guides/opencode-remote-server-vs-code).",
           "**Models are missing after you started Ollama or connected a provider elsewhere.** Run **Sidecar: Refresh Connection**.",
+        ],
+      },
+    ],
+  },
+  {
+    slug: "opencode-remote-server-vs-code",
+    title: "Connect VS Code to a remote or password-protected OpenCode server",
+    short: "A remote or password-protected server",
+    nav: "Remote server",
+    blurb: "OpenCode on another machine, with a password",
+    description:
+      "Point Sidecar at an OpenCode server on another machine or behind a password, with serverUrl and a password kept in VS Code's secret storage.",
+    summary:
+      "Sidecar normally finds the OpenCode background service on your machine by itself. For a server elsewhere, such as `opencode serve` on a build box, set `opencodeSidecar.serverUrl`, allow remote servers, and store the server's password with **Sidecar: Set Server Password…**.",
+    updated: "2026-12-03",
+    blocks: [
+      { type: "h2", text: "When you need this" },
+      {
+        type: "p",
+        text: "If OpenCode runs on the same machine as VS Code, you don't: Sidecar finds its background service and its password by itself. This guide is for an OpenCode server on another machine, a container or a VM, or any server started with its own password.",
+      },
+      { type: "h2", text: "Start the server" },
+      {
+        type: "p",
+        text: "On the other machine, start OpenCode's server with a password you choose in `OPENCODE_SERVER_PASSWORD`, listening on an address VS Code can reach:",
+      },
+      {
+        type: "code",
+        label: "Terminal (on the server)",
+        code: "OPENCODE_SERVER_PASSWORD='a-long-random-password' opencode serve --hostname 0.0.0.0 --port 4096",
+      },
+      { type: "h2", text: "Point Sidecar at it" },
+      {
+        type: "p",
+        text: "In VS Code's settings, set the server's URL. Sidecar refuses an address that isn't on this machine unless remote servers are allowed, so turn that on too:",
+      },
+      {
+        type: "code",
+        label: "settings.json",
+        code: `{
+  "opencodeSidecar.serverUrl": "https://build-box.example.com:4096",
+  "opencodeSidecar.allowRemoteServer": true
+}`,
+      },
+      { type: "h2", text: "Set its password" },
+      {
+        type: "art",
+        name: "server",
+        caption: "Hover: enter the server's password and connect.",
+      },
+      {
+        type: "steps",
+        items: [
+          "Run **Sidecar: Set Server Password…** from the Command Palette. When the server answers that it needs a password, the panel also says so and offers **Set password…**.",
+          "Enter the password the server was started with.",
+          "Sidecar reconnects with it at once.",
+        ],
+      },
+      {
+        type: "list",
+        items: [
+          "**Where it is kept.** In VS Code's secret storage (your OS keychain), never in `settings.json` or the logs.",
+          "**Where it goes.** It is stored for that server's address only, so changing `serverUrl` never sends it to another host.",
+          "**How it is sent.** As HTTP Basic auth with the username `opencode`, the way OpenCode's own clients send it. If a proxy in front of the server expects another username, set `opencodeSidecar.serverUsername`.",
+          "**Sign in.** **Sign in to OpenCode** passes the stored password on to OpenCode's CLI for that server.",
+          "**Forget it.** **Sidecar: Forget Server Password** deletes it.",
+          "**Environment variables.** Without a stored password, Sidecar uses `OPENCODE_SERVER_PASSWORD` or `OPENCODE_PASSWORD` from VS Code's environment, as OpenCode's CLI does.",
+        ],
+      },
+      { type: "h2", text: "Keep the password private" },
+      {
+        type: "p",
+        text: "HTTP Basic auth over plain `http://` sends the password unencrypted. For a server on another machine, put it behind HTTPS, or reach it through an SSH tunnel to a port on your own machine:",
+      },
+      {
+        type: "code",
+        label: "Terminal (on your machine)",
+        code: "ssh -N -L 4096:127.0.0.1:4096 build-box",
+      },
+      {
+        type: "p",
+        text: "Then start the server with `--hostname 127.0.0.1` and set `opencodeSidecar.serverUrl` to `http://127.0.0.1:4096`. That address is on your machine, so `allowRemoteServer` can stay off.",
+      },
+      { type: "h2", text: "If it doesn't connect" },
+      {
+        type: "list",
+        items: [
+          '**"…requires a password".** No password was sent: run **Sidecar: Set Server Password…**.',
+          "**\"…rejected the password\".** The stored password isn't the server's: set it again.",
+          '**"…is not a loopback address".** Turn on `opencodeSidecar.allowRemoteServer`, or use an SSH tunnel as above.',
+          "**No response.** Check that the server listens on an address and port VS Code can reach, then click **Retry**. **Sidecar: Check OpenCode Setup** reports what it found.",
         ],
       },
     ],

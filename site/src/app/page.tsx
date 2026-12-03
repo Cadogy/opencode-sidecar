@@ -426,7 +426,7 @@ export default function Home() {
               All guides →
             </Link>
           </div>
-          <ul className="mt-5 grid overflow-hidden rounded-media border border-line sm:grid-cols-2 lg:grid-cols-4">
+          <ul className="mt-5 grid overflow-hidden rounded-media border border-line sm:grid-cols-2 lg:grid-cols-5">
             {guides.map((guide) => (
               <li
                 key={guide.slug}

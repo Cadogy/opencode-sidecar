@@ -24,7 +24,7 @@ export default function GuidesIndex() {
         <h1 className="mt-5 max-w-2xl text-h2">
           Set up OpenCode in your editor, and keep it in check.
         </h1>
-        <ul className="mt-14 grid overflow-hidden rounded-media border border-line md:grid-cols-3">
+        <ul className="mt-14 grid overflow-hidden rounded-media border border-line md:grid-cols-2">
           {guides.map((guide, index) => (
             <li
               key={guide.slug}
