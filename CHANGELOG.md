@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 (2026-12-04)
+
+- **Starred models are saved.** In 0.2.1 a star in the model menu lit up but was never stored, so the model was unstarred and **Favorites** missing the next time the menu opened. Stars now stay, across restarts and with Settings Sync. ([#5](https://github.com/Cadogy/opencode-sidecar/issues/5))
+
 ## 0.2.1 (2026-12-03)
 
 Plan review with comments, model search and favorites, and a password for a remote OpenCode server.

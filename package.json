@@ -2,7 +2,7 @@
   "name": "opencode-sidecar",
   "displayName": "Sidecar for OpenCode: Chat Sidebar & GUI",
   "description": "OpenCode chat sidebar and GUI for VS Code, Cursor and VSCodium: every agent step on one timeline, live subagents, Keep/Undo review, approval modes, @ mentions, images, fork and rewind.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "cadogy",
   "private": true,
   "license": "MIT",
