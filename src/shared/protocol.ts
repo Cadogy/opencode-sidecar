@@ -703,6 +703,7 @@ const ALLOWED_KEYS: Partial<Record<WebviewMessage["type"], string[]>> = {
   selectSession: ["id"],
   closeStripTab: ["id"],
   selectModel: ["key"],
+  toggleFavoriteModel: ["key"],
   selectAgent: ["id"],
   selectRoot: ["path"],
   removeAttachment: ["id"],

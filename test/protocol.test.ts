@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import ts from "typescript";
 import { parseWebviewMessage } from "../src/shared/protocol";
 
 describe("webview message schema", () => {
@@ -49,6 +52,63 @@ describe("webview message schema", () => {
     assert.equal(parseWebviewMessage({ type: "send", text: 42 }), undefined);
     assert.equal(parseWebviewMessage({ type: "selectSession", id: "" }), undefined);
     assert.equal(parseWebviewMessage({ type: "selectModel" }), undefined);
+  });
+
+  it("accepts a star on a model (#5)", () => {
+    const m = { type: "toggleFavoriteModel", key: "anthropic/claude-sonnet-4" };
+    assert.deepEqual(parseWebviewMessage(m), m);
+    assert.equal(parseWebviewMessage({ type: "toggleFavoriteModel", key: "" }), undefined);
+  });
+
+  it("allows every field each webview message declares", () => {
+    // A field missing from ALLOWED_KEYS makes the host drop that message as malformed.
+    const file = path.join(__dirname, "..", "..", "src", "shared", "protocol.ts");
+    const src = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    const declared = new Map<string, string[]>();
+    let allowed: Record<string, string[]> | undefined;
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isTypeAliasDeclaration(node) &&
+        node.name.text === "WebviewMessage" &&
+        ts.isUnionTypeNode(node.type)
+      ) {
+        for (const member of node.type.types) {
+          if (!ts.isTypeLiteralNode(member)) continue;
+          let type = "";
+          const fields: string[] = [];
+          for (const p of member.members) {
+            if (!ts.isPropertySignature(p) || !ts.isIdentifier(p.name)) continue;
+            if (
+              p.name.text === "type" &&
+              p.type &&
+              ts.isLiteralTypeNode(p.type) &&
+              ts.isStringLiteral(p.type.literal)
+            )
+              type = p.type.literal.text;
+            else fields.push(p.name.text);
+          }
+          if (type) declared.set(type, fields);
+        }
+      }
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === "ALLOWED_KEYS" &&
+        node.initializer &&
+        ts.isObjectLiteralExpression(node.initializer)
+      ) {
+        allowed = {};
+        for (const p of node.initializer.properties) {
+          if (!ts.isPropertyAssignment(p) || !ts.isArrayLiteralExpression(p.initializer)) continue;
+          allowed[p.name.getText(src)] = p.initializer.elements.filter(ts.isStringLiteral).map((e) => e.text);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(src);
+    assert.ok(declared.size > 50 && allowed, "found the message union and ALLOWED_KEYS");
+    for (const [type, fields] of declared)
+      for (const f of fields) assert.ok(allowed![type]?.includes(f), `${type}.${f} is not in ALLOWED_KEYS`);
   });
 
   it("rejects unexpected extra fields", () => {
