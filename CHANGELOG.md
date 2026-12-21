@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 (2026-12-21)
+
+Safer permission requests, and fixes from a review of the whole extension.
 
 **Permissions**
 
