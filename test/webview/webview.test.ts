@@ -332,6 +332,65 @@ describe(
       );
     });
 
+    it("keeps the model menu on the message box while searching", async () => {
+      const rects = () =>
+        page.evaluate(() => {
+          const top = (sel: string) => document.querySelector(sel)!.getBoundingClientRect();
+          return {
+            menu: top('[data-testid="menu"]').toJSON() as DOMRect,
+            field: top('[data-testid="menu-filter"]').top,
+            strips: top(".strips").toJSON() as DOMRect,
+          };
+        });
+      await page.click('[data-testid="model-pill"]');
+      const open = await rects();
+      assert.ok(open.strips.height > 0, "the changes strip shows");
+      assert.ok(
+        Math.abs(open.strips.top - open.menu.bottom - 6) <= 1,
+        `opens just above the strip (${open.menu.bottom}, ${open.strips.top})`,
+      );
+      for (const typed of ["luna", " zzz"]) {
+        await page.keyboard.type(typed);
+        const now = await rects();
+        assert.equal(now.menu.bottom, open.menu.bottom, "stays on the box");
+        assert.equal(now.field, open.field, "the field does not move while typing");
+      }
+      assert.equal(await text('[data-testid="menu-empty"]'), "No matches");
+      assert.ok(
+        await page.$eval('[data-testid="manage-providers"]', (e) => (e as HTMLElement).offsetHeight > 0),
+        "the footer stays",
+      );
+      // Enter without a match picks nothing.
+      await clearSent();
+      await page.keyboard.press("Enter");
+      assert.equal(await lastSent("selectModel"), undefined);
+      assert.ok(await page.$('[data-testid="menu"]'), "still open");
+      // An emptied search is the full list again.
+      await page.keyboard.down("Control");
+      await page.keyboard.press("a");
+      await page.keyboard.up("Control");
+      await page.keyboard.press("Backspace");
+      assert.equal(await page.$('[data-testid="menu-empty"]'), null);
+      assert.equal(await page.$$eval('[data-testid="menu"] .menu-row:not([hidden])', (r) => r.length), 3);
+
+      // The strip goes away while the menu is open: the menu follows the box.
+      await host({ type: "state", state: baseState({ workspaceChanges: { count: 0 } }) });
+      const after = await rects();
+      const box = await page.$eval(".box", (b) => b.getBoundingClientRect().top);
+      assert.equal(after.strips.height, 0);
+      assert.ok(Math.abs(box - after.menu.bottom - 6) <= 1, "follows the box");
+    });
+
+    it("Enter on an empty model search keeps the model in use; Tab closes the menu", async () => {
+      await host({ type: "state", state: baseState({ favoriteModels: ["opencode/gpt-6-luna"] }) });
+      await page.click('[data-testid="model-pill"]');
+      await page.keyboard.press("Enter");
+      assert.equal((await lastSent("selectModel"))?.key, "opencode-go/kimi-k2.7-code");
+      await page.click('[data-testid="model-pill"]');
+      await page.keyboard.press("Tab");
+      assert.equal(await page.$('[data-testid="menu"]'), null);
+    });
+
     it("offers Set password when the server asks for one (#6)", async () => {
       const onboarding = {
         stage: "error" as const,

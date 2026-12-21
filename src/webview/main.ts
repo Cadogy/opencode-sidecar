@@ -1663,6 +1663,13 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
     }
   };
   for (const e of entries) build(e, list);
+  // Only the list is searched; the footer's rows stay in place.
+  const listItems = items.slice();
+  const noMatch = h(
+    "div",
+    { className: "menu-empty", role: "status", "data-testid": "menu-empty" },
+    "No matches",
+  );
   if (opts.footer?.length) {
     const foot = h("div", { className: "menu-foot" });
     for (const e of opts.footer) build(e, foot);
@@ -1670,25 +1677,38 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
   }
   document.body.append(menu);
 
-  // Menus of the message box open above it; others open under (or over) their button.
-  const r = anchor.getBoundingClientRect();
+  // Menus of the message box open above it and its status lines; others open under their button.
   const inBox = composerEl.contains(anchor);
-  const frame = inBox ? (boxEl.hidden ? dockEl : boxEl).getBoundingClientRect() : r;
-  const vw = window.innerWidth;
-  const natural = Math.max(menu.offsetWidth, 200);
-  const width = Math.min(
-    opts.width === "box" ? frame.width : Math.max(Math.min(natural, opts.width ?? natural), 200),
-    vw - 16,
-  );
-  menu.style.width = `${Math.round(width)}px`;
-  const left = opts.width === "box" ? frame.left : opts.align === "end" ? r.right - width : r.left;
-  menu.style.left = `${Math.round(Math.max(8, Math.min(left, vw - width - 8)))}px`;
-  list.style.maxHeight = `${opts.maxHeight ?? 360}px`;
-  const chrome = menu.offsetHeight - list.offsetHeight;
-  const room = inBox ? frame.top - 6 - 8 : window.innerHeight - r.bottom - 6 - 8;
-  if (menu.offsetHeight > room) list.style.maxHeight = `${Math.max(80, room - chrome)}px`;
-  const height = menu.offsetHeight;
-  menu.style.top = `${Math.round(inBox ? Math.max(8, frame.top - 6 - height) : r.bottom + 6)}px`;
+  const naturalWidth = Math.max(menu.offsetWidth, 200);
+  const maxList = opts.maxHeight ?? 360;
+  let listHeight = 0;
+  const place = () => {
+    const r = anchor.getBoundingClientRect();
+    const frame = inBox ? (boxEl.hidden ? dockEl : boxEl).getBoundingClientRect() : r;
+    const strips = stripsEl.getBoundingClientRect();
+    const above = strips.height ? Math.min(strips.top, frame.top) : frame.top;
+    const vw = window.innerWidth;
+    const width = Math.min(
+      opts.width === "box" ? frame.width : Math.max(Math.min(naturalWidth, opts.width ?? naturalWidth), 200),
+      vw - 16,
+    );
+    menu.style.width = `${Math.round(width)}px`;
+    const left = opts.width === "box" ? frame.left : opts.align === "end" ? r.right - width : r.left;
+    menu.style.left = `${Math.round(Math.max(8, Math.min(left, vw - width - 8)))}px`;
+    const chrome = menu.offsetHeight - list.offsetHeight;
+    const room = inBox ? above - 6 - 8 : window.innerHeight - r.bottom - 6 - 8;
+    const cap = Math.min(maxList, Math.max(80, room - chrome));
+    list.style.maxHeight = `${cap}px`;
+    if (filter) {
+      // The list keeps the height it opened with, so a search neither moves the field
+      // being typed in nor pulls the menu away from the box.
+      listHeight ||= list.offsetHeight;
+      list.style.height = `${listHeight}px`;
+    }
+    const height = menu.offsetHeight;
+    menu.style.top = `${Math.round(inBox ? Math.max(8, above - 6 - height) : r.bottom + 6)}px`;
+  };
+  place();
   anchor.setAttribute("aria-expanded", "true");
 
   const visible = () => items.filter((x) => !x.hidden && !(x as HTMLButtonElement).disabled);
@@ -1697,30 +1717,38 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
     if (!v.length) return;
     v[(i + v.length) % v.length].focus();
   };
+  const selected = () =>
+    listItems.find((i) => i.classList.contains("sel") && !(i as HTMLButtonElement).disabled);
   filter?.addEventListener("input", () => {
     const q = filter.value.trim().toLowerCase();
     // Every word must match, in any order ("sonnet anthropic").
     const words = q.split(/\s+/).filter(Boolean);
-    for (const it of items) {
+    for (const it of listItems) {
       const find = it.dataset.find ?? "";
       it.hidden = words.some((w) => !find.includes(w));
       if (it.parentElement?.classList.contains("menu-row")) it.parentElement.hidden = it.hidden;
     }
     // Headings, notes and separators show only around matching items.
+    noMatch.remove();
     let headingEl: HTMLElement | null = null;
     let any = false;
     for (const child of Array.from(list.children) as HTMLElement[]) {
       if (child.classList.contains("menu-h")) {
-        if (headingEl) headingEl.hidden = !any;
+        if (headingEl) headingEl.hidden = !!q && !any;
         headingEl = child;
         any = false;
       } else if (child.classList.contains("menu-item") || child.classList.contains("menu-row")) {
         if (!child.hidden) any = true;
       } else child.hidden = !!q;
     }
-    if (headingEl) headingEl.hidden = !any;
+    if (headingEl) headingEl.hidden = !!q && !any;
+    if (q && listItems.every((it) => it.hidden)) list.append(noMatch);
+    // The best match is at the top; an emptied search goes back to the entry in use.
+    list.scrollTop = 0;
+    if (!q) selected()?.scrollIntoView({ block: "nearest" });
   });
   filter?.addEventListener("keydown", (e) => {
+    if (e.isComposing) return; // Enter and the arrows belong to the input method
     if (e.key === "ArrowDown") {
       e.preventDefault();
       // With nothing typed, start from the selected entry (the model in use), as without a filter.
@@ -1729,7 +1757,9 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
       focus(Math.max(at, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      visible()[0]?.click();
+      // With nothing typed, Enter keeps the entry in use rather than switching to the first.
+      const first = listItems.find((x) => !x.hidden && !(x as HTMLButtonElement).disabled);
+      ((filter.value.trim() ? undefined : selected()) ?? first)?.click();
     }
   });
   menu.addEventListener("keydown", (e) => {
@@ -1739,7 +1769,8 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
       e.preventDefault();
       e.stopPropagation();
       closeMenu(true);
-    } else if (e.target === filter) return;
+    } else if (e.key === "Tab") closeMenu(true);
+    else if (e.target === filter) return;
     else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       if (e.key === "ArrowUp" && cur === 0 && filter) filter.focus();
@@ -1747,7 +1778,7 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
     } else if (e.key === "Home" || e.key === "End") {
       e.preventDefault();
       focus(e.key === "Home" ? 0 : v.length - 1);
-    } else if (e.key === "Tab") closeMenu(true);
+    }
   });
   const onOutside = (e: Event) => {
     const target = e.target as Node;
@@ -1757,16 +1788,20 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
   document.addEventListener("mousedown", onOutside, true);
   window.addEventListener("resize", onResize);
   window.addEventListener("blur", onResize);
+  // The box grows, or a status line appears over it, while the menu is open.
+  const follow = inBox ? new ResizeObserver(place) : null;
+  follow?.observe(bottomEl);
   openMenuState = {
     anchor,
     el: menu,
     cleanup: () => {
+      follow?.disconnect();
       document.removeEventListener("mousedown", onOutside, true);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("blur", onResize);
     },
   };
-  const sel = items.find((i) => i.classList.contains("sel") && !(i as HTMLButtonElement).disabled);
+  const sel = selected();
   if (filter) {
     filter.focus();
     sel?.scrollIntoView({ block: "nearest" });

@@ -2622,6 +2622,10 @@ kbd {
   font-size: 0.9em;
   line-height: 1.35;
 }
+.menu-empty {
+  padding: 6px 10px;
+  color: var(--muted);
+}
 /* Cost tables in the usage menu: names take the room left, figures line up on the right. */
 .menu-table {
   width: 100%;

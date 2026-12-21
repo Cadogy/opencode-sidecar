@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Menus stay on the message box while you search.** Searching the model or `/` menu shrank it from the bottom, leaving it floating in the middle of the panel; it now keeps its place and size, with the variant, Budget Guard and **Manage providers…** always in reach, and says **No matches** when nothing fits. Menus open above the workspace changes line instead of over it. Enter on an empty model search keeps the model in use instead of switching to the first favorite, and Tab closes the menu.
+
 ## 0.2.2 (2026-12-04)
 
 - **Starred models are saved.** In 0.2.1 a star in the model menu lit up but was never stored, so the model was unstarred and **Favorites** missing the next time the menu opened. Stars now stay, across restarts and with Settings Sync. ([#5](https://github.com/Cadogy/opencode-sidecar/issues/5))
