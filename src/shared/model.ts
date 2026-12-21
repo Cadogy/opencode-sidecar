@@ -92,6 +92,8 @@ export interface AgentOption {
   name: string;
   /** OpenCode's one-line description of the agent, when it has one. */
   description?: string;
+  /** The agent's `steps` in OpenCode's config: a run ends at this many steps. */
+  steps?: number;
 }
 
 export interface SessionSummary {

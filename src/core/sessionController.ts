@@ -137,6 +137,11 @@ export interface ControllerDefaults {
   /** Budget level used when the workspace has no remembered choice. */
   budgetLevel?: BudgetLevel;
   budget?: BudgetSettings;
+  /**
+   * OpenCode ends a run at its agent's `steps`. True: the task goes on in a new run while
+   * Budget Guard has room (or is off), so its limit is the one that counts.
+   */
+  continuePastAgentSteps?: boolean;
   /** Warn when the context window is this full (0–100; 0 disables). */
   contextWarnPercent?: number;
   /** Localized UI strings for controller-generated messages. */
@@ -152,6 +157,9 @@ export interface ControllerStrings {
   budgetStopping: (file: string) => string;
   budgetStoppedAfter: (file: string) => string;
   contextWarning: (percent: number) => string;
+  /** The run ended at the agent's own step limit and goes on; `of`: Budget Guard's limit, null for none. */
+  agentStepsContinued: (agent: string, cap: number, done: number, of: number | null) => string;
+  agentStepsStopped: (agent: string, cap: number) => string;
 }
 
 const EN_STRINGS: ControllerStrings = {
@@ -160,6 +168,10 @@ const EN_STRINGS: ControllerStrings = {
   budgetStopping: (f) => `Task budget reached. Stopping once ${f} is written.`,
   budgetStoppedAfter: (f) => `Task budget reached. Stopped after finishing ${f}.`,
   contextWarning: (p) => `The context window is ${p}% full. Consider starting a new session.`,
+  agentStepsContinued: (agent, cap, done, of) =>
+    `OpenCode ends a ${agent} run after ${cap} steps. Continuing the task (${of === null ? `${done} steps so far` : `${done} of ${of} steps`}).`,
+  agentStepsStopped: (agent, cap) =>
+    `${agent} stopped at its limit of ${cap} steps, set in OpenCode's config (the agent's "steps"). Budget Guard cannot raise it.`,
 };
 
 /** Agent-attributed changes from OpenCode's session snapshots. */
@@ -298,6 +310,10 @@ export class SessionController {
   /** True between session.execution.started and its idle marker (from OpenCode events). */
   private execActive = false;
   private execSeq = 0;
+  /** The run going on now: its steps, those since the last user message, and its agent. */
+  private run = { steps: 0, sinceUser: 0, agent: null as string | null };
+  /** This window started the run, so it (and no other window) may continue it. */
+  private ownRun = false;
   private taskStopReason: "budget" | null = null;
   /** Whether a pending inbox item will start a new task when delivered. */
   private pendingStartsTask = new Map<string, boolean>();
@@ -1143,6 +1159,8 @@ export class SessionController {
     this.execActive = false;
     this.taskStopReason = null;
     this.pendingStartsTask.clear();
+    this.ownRun = false;
+    this.run = { steps: 0, sinceUser: 0, agent: null };
     this.budget.reset();
     clearTimeout(this.stopTimer);
     this.goal = null;
@@ -1926,6 +1944,7 @@ export class SessionController {
         ...payload,
         ...(delivery ? { delivery } : {}),
       });
+      if (!wasBusy) this.ownRun = true;
       this.lastPayload = payload;
       if (!wasBusy && res.id && !this.deliveredEarly.has(res.id) && !this.transcript.has(`user:${res.id}`))
         this.undelivered.add(res.id);
@@ -2819,6 +2838,51 @@ export class SessionController {
     }
   }
 
+  /**
+   * OpenCode ends a run at its agent's `steps` with a text-only summary and reports it as
+   * succeeded. When the run that just ended did, the task goes on in a new run counted
+   * together with it, unless Budget Guard's limit is reached. True when it goes on.
+   */
+  private continuePastCap(outcome: "succeeded" | "failed" | "interrupted"): boolean {
+    if (outcome !== "succeeded" || !this.ownRun || !this.current || this.taskStopReason) return false;
+    const agent = this.agents?.find((a) => a.id === (this.run.agent ?? this.selectedAgent));
+    const cap = agent?.steps;
+    if (!agent || !cap || (this.run.steps !== cap && this.run.sinceUser !== cap)) return false;
+    if (this.budget.isExceeded()) return false;
+    // A queued message is what the user wants next, and an active goal continues by itself.
+    if (this.pending.length || this.goal?.state.status === "active") return false;
+    if (!this.defaults().continuePastAgentSteps) {
+      this.deferred.push({
+        type: "notice",
+        level: "info",
+        text: this.strings().agentStepsStopped(agent.name, cap),
+      });
+      return false;
+    }
+    const v = this.budget.view();
+    this.deferred.push({
+      type: "notice",
+      level: "info",
+      text: this.strings().agentStepsContinued(agent.name, cap, v.taskSteps, v.limits.maxSteps),
+    });
+    this.log.info(`${agent.id} reached OpenCode's limit of ${cap} steps: continuing the task`);
+    const id = this.current.id;
+    this.budget.carryOn();
+    // After this batch of events, so the end of the run is shown before the next one starts.
+    queueMicrotask(() => void this.startNextRun(id));
+    return true;
+  }
+
+  private async startNextRun(id: string): Promise<void> {
+    // The user was faster (another message or session): their choice stands.
+    if (this.disposed || this.busy || this.current?.id !== id) return this.budget.carryOn(false);
+    if (await this.dispatch({ text: CONTINUE_TEXT, files: [] })) return;
+    this.budget.carryOn(false);
+    if (this.current?.id !== id) return;
+    this.finishTask("failed");
+    this.sink.onStateChanged();
+  }
+
   /** Edit calls of the open session that are writing now, with the file each one writes. */
   private runningEdits(): Array<{ id: string; file: string }> {
     const out: Array<{ id: string; file: string }> = [];
@@ -3111,6 +3175,7 @@ export class SessionController {
         this.busy = true;
         this.execActive = true;
         this.execSeq++;
+        this.run = { steps: 0, sinceUser: 0, agent: null };
         this.budget.startTask(this.sessionCost ?? 0);
         break;
       case "session.idle":
@@ -3132,7 +3197,8 @@ export class SessionController {
           });
         }
         if (!replay) {
-          this.finishTask(ev.outcome);
+          if (!this.continuePastCap(ev.outcome)) this.finishTask(ev.outcome);
+          this.ownRun = false;
           void this.refreshQuota();
         }
         break;
@@ -3195,8 +3261,10 @@ export class SessionController {
         break;
       case "user.message":
         if (this.firstUserText === null) this.firstUserText = ev.text;
+        this.run.sinceUser = 0;
         break;
       case "step.started":
+        this.run.agent = ev.agent ?? this.run.agent;
         // The model has the messages: none is waiting for delivery any more.
         this.undelivered.clear();
         break;
@@ -3210,6 +3278,8 @@ export class SessionController {
         this.steps++;
         this.ledger.add(ev);
         if (!replay) {
+          this.run.steps++;
+          this.run.sinceUser++;
           this.checkBudget(this.budget.recordStep());
           this.checkContext();
         }

@@ -15,6 +15,8 @@ export interface SidebarConfig {
   showStatusBarItem: boolean;
   budgetDefault: BudgetLevel;
   budget: BudgetSettings;
+  /** Go on with a task OpenCode ended at its agent's own `steps` limit. */
+  continuePastAgentSteps: boolean;
   contextWarnPercent: number;
   /** Pin the prompt of the turn being read while scrolling. */
   stickyPrompt: boolean;
@@ -77,6 +79,7 @@ export function readConfig(): SidebarConfig {
     showUsage: c.get<boolean>("showUsage", true),
     showStatusBarItem: c.get<boolean>("showStatusBarItem", true),
     budgetDefault: (LEVELS as string[]).includes(level) ? (level as BudgetLevel) : "medium",
+    continuePastAgentSteps: c.get<boolean>("budget.continuePastAgentSteps", true),
     budget: {
       presets: {
         small: limits(c.get("budget.small"), DEFAULT_BUDGETS.small),

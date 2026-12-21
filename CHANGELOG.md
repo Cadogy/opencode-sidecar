@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Budget Guard's step limit is the one that counts.** With a `steps` limit on the agent in OpenCode's config, a task ended there (after 30 steps, say) even with Budget Guard at 500 or off. Sidecar now continues the task until Budget Guard's own limit, or with no step limit when it is off, counting all of it as one task, and a line in the chat says so. It continues only runs you started in the open session. `opencodeSidecar.budget.continuePastAgentSteps` turns it off; the line then says why the agent stopped.
+
 ## 0.2.4 (2026-12-21)
 
 - **Sending a message no longer jumps up the chat.** After a long answer, sending the next message could leave the chat scrolled far up with **Jump to latest** showing, and the reply streamed out of view. The chat now stays at the end until you scroll up yourself.

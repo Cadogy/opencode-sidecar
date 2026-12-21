@@ -607,6 +607,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           agent: c.defaultAgent.trim(),
           budgetLevel: c.budgetDefault,
           budget: c.budget,
+          continuePastAgentSteps: c.continuePastAgentSteps,
           contextWarnPercent: c.contextWarnPercent,
           stuck: c.stuckDetection ? { repeats: 3, stallMs: c.stuckMinutes * 60_000 } : null,
           strings: uiLocale() === "ar" ? AR_STRINGS : undefined,

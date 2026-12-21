@@ -116,6 +116,11 @@ export class BudgetTracker {
     this.warned = false;
   }
 
+  /** The task goes on in a new run (OpenCode ended this one at its step cap): keep counting. */
+  carryOn(on = true): void {
+    this.carry = on;
+  }
+
   /** The user raised the budget level; the current task continues under the new limits. */
   increaseTo(level: BudgetLevel): void {
     this.level = level;

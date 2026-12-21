@@ -53,6 +53,101 @@ function step(c: SessionController, n = 1) {
   }
 }
 
+describe("an agent's own step limit in OpenCode", () => {
+  /** A run of an agent OpenCode ends after 3 steps. */
+  async function capped(o: { budget?: BudgetLevel; maxSteps?: number; on?: boolean } = {}) {
+    const env = setup(o.budget ?? "off");
+    env.client.agents = [{ id: "build", name: "Build", steps: 3 }];
+    const inner = env.c as unknown as { defaults: () => object };
+    const defaults = inner.defaults;
+    inner.defaults = () => ({
+      ...defaults(),
+      continuePastAgentSteps: o.on ?? true,
+      budget: {
+        presets: { ...DEFAULT_BUDGETS, custom: { maxCost: null, maxSteps: o.maxSteps ?? 500 } },
+        warnAt: 0.8,
+      },
+    });
+    await env.c.setDirectory(DIR);
+    await env.c.send("do the task", []);
+    start(env.c);
+    return env;
+  }
+  const start = (c: SessionController) =>
+    c.handleRawEvent(raw("session.execution.started", { sessionID: "ses_1" }));
+  const end = async (c: SessionController) => {
+    c.handleRawEvent(raw("session.execution.succeeded", { sessionID: "ses_1" }));
+    await tick();
+  };
+  const notices = (emitted: UiEvent[]) => emitted.flatMap((e) => (e.type === "notice" ? [e.text] : []));
+
+  it("goes on up to Budget Guard's limit, as one task", async () => {
+    const { c, client, emitted } = await capped({ budget: "custom", maxSteps: 7 });
+    step(c, 3);
+    await end(c);
+    assert.equal(client.callsTo("prompt").length, 2, "continued");
+    assert.equal(c.taskView()?.status, "running");
+    assert.match(notices(emitted)[0], /after 3 steps.*3 of 7 steps/);
+    start(c);
+    step(c, 3);
+    await end(c);
+    assert.equal(client.callsTo("prompt").length, 3);
+    assert.equal(c.budgetView().taskSteps, 6, "counted together");
+    start(c);
+    step(c, 1);
+    await tick();
+    assert.equal(client.callsTo("interrupt").length, 1, "Budget Guard stops it at 7");
+    c.handleRawEvent(raw("session.execution.interrupted", { sessionID: "ses_1", reason: "user" }));
+    await tick();
+    assert.equal(client.callsTo("prompt").length, 3, "and it stays stopped");
+    assert.equal(c.taskView()?.status, "budget-stopped");
+  });
+
+  it("has no step limit with Budget Guard off, until the agent is done", async () => {
+    const { c, client } = await capped();
+    for (let i = 0; i < 5; i++) {
+      step(c, 3);
+      await end(c);
+      start(c);
+    }
+    assert.equal(client.callsTo("prompt").length, 6);
+    step(c, 2);
+    await end(c);
+    assert.equal(client.callsTo("prompt").length, 6, "a run that ends before the limit is finished");
+    assert.equal(c.taskView()?.status, "completed");
+  });
+
+  it("does not continue a stopped run, one from another window, or past a limit reached together", async () => {
+    const stopped = await capped();
+    step(stopped.c, 3);
+    stopped.c.handleRawEvent(raw("session.execution.interrupted", { sessionID: "ses_1", reason: "user" }));
+    await tick();
+    assert.equal(stopped.client.callsTo("prompt").length, 1);
+
+    const other = await capped();
+    step(other.c, 1);
+    await end(other.c);
+    start(other.c); // started elsewhere
+    step(other.c, 3);
+    await end(other.c);
+    assert.equal(other.client.callsTo("prompt").length, 1);
+
+    const same = await capped({ budget: "custom", maxSteps: 3 });
+    step(same.c, 3);
+    await end(same.c);
+    assert.equal(same.client.callsTo("prompt").length, 1);
+  });
+
+  it("says why the agent stopped when continuing is turned off", async () => {
+    const { c, client, emitted } = await capped({ on: false });
+    step(c, 3);
+    await end(c);
+    assert.equal(client.callsTo("prompt").length, 1);
+    assert.match(notices(emitted)[0], /Build stopped at its limit of 3 steps/);
+    assert.equal(c.taskView()?.status, "completed");
+  });
+});
+
 describe("budget guard in the controller", () => {
   it("warns at 80% and interrupts the real run at the hard limit", async () => {
     const { c, client, emitted } = await running("small");

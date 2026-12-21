@@ -577,7 +577,13 @@ export class HttpOpenCodeClient implements OpenCodeClient {
       // Only primary agents can drive a session; subagents and hidden agents are internal.
       if (!id || r.hidden === true || r.mode === "subagent") continue;
       const description = firstSentence(r.description);
-      out.push(description ? { id, name: str(r.name) ?? id, description } : { id, name: str(r.name) ?? id });
+      const steps = num(r.steps);
+      out.push({
+        id,
+        name: str(r.name) ?? id,
+        ...(description ? { description } : {}),
+        ...(steps ? { steps } : {}),
+      });
     }
     return out;
   }

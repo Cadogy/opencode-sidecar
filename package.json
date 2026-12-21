@@ -547,6 +547,11 @@
           "default": 80,
           "markdownDescription": "Warn when a task reaches this percentage of its budget."
         },
+        "opencodeSidecar.budget.continuePastAgentSteps": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "OpenCode can end a run after a number of steps set for the agent (`steps` in `opencode.json` or the agent's file). When it does, continue the task until Budget Guard's limit is reached, or without a step limit when Budget Guard is off. Turn this off to stop at the agent's own limit."
+        },
         "opencodeSidecar.budget.contextWarnPercent": {
           "type": "integer",
           "minimum": 0,
