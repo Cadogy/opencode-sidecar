@@ -391,6 +391,75 @@ describe(
       assert.equal(await page.$('[data-testid="menu"]'), null);
     });
 
+    it("stays at the end of a long chat when a message is sent, until the reader scrolls up", async () => {
+      await page.setViewport({ width: 700, height: 900 });
+      // The last answer is much taller than the 480px its turn is assumed to have once the
+      // sent message makes it an earlier turn.
+      const lines = Array.from({ length: 150 }, (_, i) => `Line ${i}`).join("\n\n");
+      const ask = (id: string): TranscriptItem => ({
+        kind: "user",
+        id: `user:${id}`,
+        text: `Question ${id}`,
+        attachments: [],
+        time: Date.now(),
+      });
+      await host({
+        type: "transcript",
+        items: [
+          ask("1"),
+          { kind: "assistant", id: "text:1", text: "Short.", streaming: false },
+          ask("2"),
+          { kind: "assistant", id: "text:2", text: lines, streaming: false },
+        ],
+      });
+      const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const end = () =>
+        page.evaluate(() => {
+          const s = document.querySelector(".conversation")!;
+          return {
+            gap: Math.round(s.scrollHeight - s.scrollTop - s.clientHeight),
+            jump: !(document.querySelector('[data-testid="jump-latest"]') as HTMLElement).hidden,
+          };
+        });
+      const atEnd = async (when: string) => {
+        await pause(150);
+        const e = await end();
+        assert.ok(e.gap < 48 && !e.jump, `${when}: ${JSON.stringify(e)}`);
+      };
+      await atEnd("opened");
+      await page.click("textarea");
+      for (let i = 0; i < 6; i++) {
+        await page.keyboard.type("a line");
+        await page.keyboard.down("Shift");
+        await page.keyboard.press("Enter");
+        await page.keyboard.up("Shift");
+      }
+      await page.keyboard.type("last");
+      await atEnd("typing");
+      await page.keyboard.press("Enter");
+      await host({
+        type: "events",
+        events: [{ type: "user.message", id: "sent", text: "next", attachments: [], time: Date.now() }],
+      });
+      await atEnd("sent");
+      const stream = async () => {
+        for (let i = 0; i < 10; i++)
+          await host({
+            type: "events",
+            events: [{ type: "assistant.delta", partId: "sent:0", delta: "word\n\n" }],
+          });
+      };
+      await stream();
+      await atEnd("streaming");
+      // The reader scrolls up while text streams: the chat lets go and stays there.
+      await page.mouse.move(300, 300);
+      await page.mouse.wheel({ deltaY: -600 });
+      await pause(300);
+      await stream();
+      const up = await end();
+      assert.ok(up.gap > 300 && up.jump, `scrolled up: ${JSON.stringify(up)}`);
+    });
+
     it("offers Set password when the server asks for one (#6)", async () => {
       const onboarding = {
         stage: "error" as const,

@@ -1289,6 +1289,7 @@ function submit(flip = false) {
   persist();
   autosize();
   stickToBottom = true;
+  gestureAt = -Infinity;
   renderComposer(state);
 }
 
@@ -5205,16 +5206,49 @@ function modeMenu(): MenuEntry[] {
 let stickToBottom = true;
 /** How many steps the chat had when the reader scrolled away from its end. */
 let itemsWhenLeft = 0;
+/** The chat's height and view when it was last at its end, to tell a layout change from a scroll. */
+let endGeometry = "";
+const geometry = () => `${scroller.scrollHeight}/${scroller.clientHeight}`;
+/** When the reader last used the wheel, a finger, the pointer or a key on the chat. */
+let gestureAt = -Infinity;
+let pointerHeld = false;
+const GESTURE_MS = 1000;
+const byReader = () => pointerHeld || performance.now() - gestureAt < GESTURE_MS;
+const gesture = () => (gestureAt = performance.now());
+for (const type of ["wheel", "touchmove", "keydown"] as const)
+  scroller.addEventListener(type, gesture, { passive: true });
+scroller.addEventListener("pointerdown", () => {
+  pointerHeld = true; // the scrollbar, or a selection dragged past the edge
+  gesture();
+});
+for (const type of ["pointerup", "pointercancel", "blur"] as const)
+  window.addEventListener(type, () => {
+    if (pointerHeld) gesture();
+    pointerHeld = false;
+  });
 scroller.addEventListener("scroll", () => {
   const was = stickToBottom;
+  const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  // Turns get their real height only as they come into view (content-visibility), so the end
+  // can move away right after the chat went there. Only the reader leaves the end.
+  if (was && gap >= 48 && !byReader() && geometry() !== endGeometry) return maybeScroll();
+  if (gap < 48) endGeometry = geometry();
   stickToBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
   if (was && !stickToBottom) itemsWhenLeft = shown().items.length;
   renderJump();
 });
 function maybeScroll() {
-  if (stickToBottom) scroller.scrollTop = scroller.scrollHeight;
+  if (stickToBottom) {
+    scroller.scrollTop = scroller.scrollHeight;
+    endGeometry = geometry();
+  }
   renderJump();
 }
+// The conversation changed height without a redraw. Not after a click or key in it: a row
+// the reader just opened stays where it is.
+new ResizeObserver(() => {
+  if (stickToBottom && !byReader()) maybeScroll();
+}).observe(listEl);
 function renderJump(): void {
   const away = !stickToBottom && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight >= 48;
   jumpEl.hidden = !away;

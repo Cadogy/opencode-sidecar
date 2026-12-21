@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Sending a message no longer jumps up the chat.** After a long answer, sending the next message could leave the chat scrolled far up with **Jump to latest** showing, and the reply streamed out of view. The chat now stays at the end until you scroll up yourself.
+
 ## 0.2.3 (2026-12-21)
 
 - **Menus stay on the message box while you search.** Searching the model or `/` menu shrank it from the bottom, leaving it floating in the middle of the panel; it now keeps its place and size, with the variant, Budget Guard and **Manage providers…** always in reach, and says **No matches** when nothing fits. Menus open above the workspace changes line instead of over it. Enter on an empty model search keeps the model in use instead of switching to the first favorite, and Tab closes the menu.
