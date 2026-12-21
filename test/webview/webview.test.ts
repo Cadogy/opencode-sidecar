@@ -460,6 +460,42 @@ describe(
       assert.ok(up.gap > 300 && up.jump, `scrolled up: ${JSON.stringify(up)}`);
     });
 
+    it("lets go of a fast reply on a gentle scroll up, and follows again at the end (#8)", async () => {
+      await page.setViewport({ width: 700, height: 900 });
+      const text = Array.from({ length: 80 }, (_, i) => `Line ${i}`).join("\n\n");
+      const code = "```\n" + Array.from({ length: 80 }, (_, i) => `code ${i}`).join("\n") + "\n```";
+      await host({
+        type: "transcript",
+        items: [{ kind: "assistant", id: "text:1", text: `${text}\n\n${code}`, streaming: false }],
+      });
+      const gap = () =>
+        page.$eval(".conversation", (s) => Math.round(s.scrollHeight - s.scrollTop - s.clientHeight));
+      const delta = () =>
+        host({
+          type: "events",
+          events: [{ type: "assistant.delta", partId: "fast:0", delta: "word\n\n" }],
+        });
+      await delta();
+      assert.ok((await gap()) < 2, "follows");
+      await page.mouse.move(300, 300);
+      // A trackpad's small steps, with text arriving between them.
+      for (let i = 0; i < 8; i++) {
+        await page.mouse.wheel({ deltaY: -10 });
+        await delta();
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      const top = await page.$eval(".conversation", (s) => s.scrollTop);
+      for (let i = 0; i < 5; i++) await delta();
+      assert.equal(await page.$eval(".conversation", (s) => s.scrollTop), top, "the reader stays put");
+      assert.ok((await gap()) > 150, "the reply went on below");
+      assert.equal(await page.$eval('[data-testid="jump-latest"]', (j) => (j as HTMLElement).hidden), false);
+      // Back at the end, it follows again.
+      await page.mouse.wheel({ deltaY: 5000 });
+      await new Promise((r) => setTimeout(r, 400));
+      for (let i = 0; i < 3; i++) await delta();
+      assert.ok((await gap()) < 2, "follows again");
+    });
+
     it("offers Set password when the server asks for one (#6)", async () => {
       const onboarding = {
         stage: "error" as const,

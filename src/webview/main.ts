@@ -5217,6 +5217,37 @@ const byReader = () => pointerHeld || performance.now() - gestureAt < GESTURE_MS
 const gesture = () => (gestureAt = performance.now());
 for (const type of ["wheel", "touchmove", "keydown"] as const)
   scroller.addEventListener(type, gesture, { passive: true });
+/**
+ * Scrolling up lets go of the end at once, whatever the distance: in a fast reply the first
+ * few pixels are still near the end, and the next words would pull the reader back.
+ */
+function letGo(target: EventTarget | null): void {
+  if (!stickToBottom || scroller.scrollTop <= 0) return;
+  // A list or output with its own scrollbar takes the scroll until it is at its top.
+  for (let el = target as Element | null; el && el !== scroller; el = el.parentElement)
+    if (el.scrollTop > 0 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return;
+  stickToBottom = false;
+  itemsWhenLeft = shown().items.length;
+}
+scroller.addEventListener(
+  "wheel",
+  (e) => {
+    if (e.deltaY < 0 && !e.ctrlKey && !e.shiftKey) letGo(e.target);
+  },
+  { passive: true },
+);
+let touchY = 0;
+scroller.addEventListener("touchstart", (e) => (touchY = e.touches[0].clientY), { passive: true });
+scroller.addEventListener(
+  "touchmove",
+  (e) => {
+    const y = e.touches[0].clientY;
+    if (e.touches.length === 1 && y > touchY) letGo(e.target);
+    touchY = y;
+  },
+  { passive: true },
+);
+let lastTop = 0;
 scroller.addEventListener("pointerdown", () => {
   pointerHeld = true; // the scrollbar, or a selection dragged past the edge
   gesture();
@@ -5229,11 +5260,14 @@ for (const type of ["pointerup", "pointercancel", "blur"] as const)
 scroller.addEventListener("scroll", () => {
   const was = stickToBottom;
   const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  const up = scroller.scrollTop < lastTop;
+  lastTop = scroller.scrollTop;
   // Turns get their real height only as they come into view (content-visibility), so the end
   // can move away right after the chat went there. Only the reader leaves the end.
   if (was && gap >= 48 && !byReader() && geometry() !== endGeometry) return maybeScroll();
   if (gap < 48) endGeometry = geometry();
-  stickToBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 48;
+  // Near the end the chat follows again, but not while the reader is on the way up from it.
+  stickToBottom = gap < 48 && (was || !up || gap < 1);
   if (was && !stickToBottom) itemsWhenLeft = shown().items.length;
   renderJump();
 });

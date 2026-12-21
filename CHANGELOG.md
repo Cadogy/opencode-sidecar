@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Sending a message no longer jumps up the chat.** After a long answer, sending the next message could leave the chat scrolled far up with **Jump to latest** showing, and the reply streamed out of view. The chat now stays at the end until you scroll up yourself.
+- **Scrolling up during a fast reply works at once.** Small trackpad steps were pulled back to the end by the next words; now any scroll up stops following, and scrolling back down to the end (or **Jump to latest**) follows again. Thanks to [@hussain](https://github.com/hussain) of ACP Patchbay for sharing their notes on this. ([#8](https://github.com/Cadogy/opencode-sidecar/issues/8))
 
 ## 0.2.3 (2026-12-21)
 
