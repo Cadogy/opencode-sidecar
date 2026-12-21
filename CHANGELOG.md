@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.5 (2026-12-21)
 
 - **Budget Guard's step limit is the one that counts.** With a `steps` limit on the agent in OpenCode's config, a task ended there (after 30 steps, say) even with Budget Guard at 500 or off. Sidecar now continues the task until Budget Guard's own limit, or with no step limit when it is off, counting all of it as one task, and a line in the chat says so. It continues only runs you started in the open session. `opencodeSidecar.budget.continuePastAgentSteps` turns it off; the line then says why the agent stopped.
 
