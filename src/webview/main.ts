@@ -50,6 +50,7 @@ import {
   MODE_LABELS,
   MODE_LINES,
   type ApprovalMode,
+  type PermissionRule,
   type RuleEffect,
 } from "../shared/approval";
 import { isBuiltInAgent, overrideWarning, validateAgentName } from "../shared/agentName";
@@ -59,7 +60,7 @@ import { formatRate, ThroughputMeter } from "../shared/throughput";
 import { Transcript } from "../shared/transcript";
 import { translate, type StringKey } from "./i18n";
 import { grammarFor, highlightBlock, highlightLine } from "./highlight";
-import { parseMarkdown, type Block, type Inline } from "./markdown";
+import { filePathOf, parseMarkdown, type Block, type Inline } from "./markdown";
 import {
   clipQuote,
   isPlanAgent,
@@ -160,6 +161,7 @@ const persisted = vscode.getState() as
       pastes?: Paste[];
       pasteMemory?: string[];
       planComments?: PlanComment[];
+      sentMentions?: PromptMention[];
     }
   | undefined;
 if (persisted?.draft) draft = persisted.draft;
@@ -167,6 +169,9 @@ if (persisted?.delivery === "queue") deliveryMode = "queue";
 if (Array.isArray(persisted?.mentions)) mentions = persisted.mentions;
 if (Array.isArray(persisted?.pastes)) pastes = persisted.pastes;
 if (Array.isArray(persisted?.pasteMemory)) pasteMemory = persisted.pasteMemory;
+/** Mentions sent lately, newest first: a prompt shown again carries them again. */
+let sentMentions: PromptMention[] = Array.isArray(persisted?.sentMentions) ? persisted.sentMentions : [];
+const SENT_MENTIONS = 100;
 /** Comments on Plan answers, kept with the webview's state until they are sent or discarded. */
 let planComments: PlanComment[] = Array.isArray(persisted?.planComments)
   ? persisted.planComments.filter(
@@ -177,7 +182,15 @@ let planComments: PlanComment[] = Array.isArray(persisted?.planComments)
 const t = (key: StringKey) => translate(state?.locale ?? "en", key);
 
 function persist() {
-  vscode.setState({ draft, delivery: deliveryMode, mentions, pastes, pasteMemory, planComments });
+  vscode.setState({
+    draft,
+    delivery: deliveryMode,
+    mentions,
+    pastes,
+    pasteMemory,
+    planComments,
+    sentMentions,
+  });
 }
 
 // ------------------------------------------------------------------- icons
@@ -359,6 +372,7 @@ const bookmarksEl = h("section", {
   className: "bookmarks popover",
   "aria-label": "Bookmarks",
   "data-testid": "bookmarks",
+  tabindex: "-1",
   hidden: true,
 });
 const sessionsEl = h("section", {
@@ -551,6 +565,7 @@ function paintDelivery(): void {
 new ResizeObserver(() => {
   paintDelivery();
   fitTools();
+  autosize(); // the text wraps differently at another width
 }).observe(app);
 /**
  * When the tools do not fit beside Send (the limits chip, a long model name), the row
@@ -582,9 +597,15 @@ const boxTools = h(
 );
 /** The pasted text of the chip that was opened, read-only, under the chips. */
 const pasteViewEl = h("div", { className: "paste-view", "data-testid": "paste-view", hidden: true });
-const boxEl = h("div", { className: "box" }, chipsEl, pasteViewEl, input, boxTools);
+/** Why nothing was sent or attached, under the text until the box is typed in again. */
+const hintEl = h("div", { className: "box-hint", role: "status", "data-testid": "box-hint", hidden: true });
+function boxHint(text: string): void {
+  hintEl.textContent = text;
+  hintEl.hidden = !text;
+}
+const boxEl = h("div", { className: "box" }, chipsEl, pasteViewEl, input, hintEl, boxTools);
 /** Permission and question docks replace the message box while a request waits. */
-const dockEl = h("div", { className: "dock-slot", hidden: true });
+const dockEl = h("div", { className: "dock-slot", hidden: true, tabindex: "-1" });
 composerEl.append(boxEl, dockEl);
 
 plusBtn.addEventListener("click", () =>
@@ -682,11 +703,24 @@ function showHistory(pos: number, hist: string[]): void {
     pastes = historyDraftPastes;
   }
   draft = input.value;
+  mentions = mentionsIn(draft);
   persist();
   autosize();
+  boxHint("");
   input.setSelectionRange(input.value.length, input.value.length);
-  updateMention();
+  // A prompt ending in an `@token` or `/command` opens no list: the keys stay the history's.
+  closeMention();
   if (state) renderComposer(state);
+}
+/** The mentions sent lately whose token is in `text`, so sending it again attaches them again. */
+function mentionsIn(text: string): PromptMention[] {
+  // The whole token only: "@src" is not mentioned by "@src/a.ts".
+  const whole = (token: string) => {
+    for (let i = text.indexOf(token); i >= 0; i = text.indexOf(token, i + 1))
+      if (!/^(?:[\w/\\-]|\.\w)/.test(text.slice(i + token.length))) return true;
+    return false;
+  };
+  return sentMentions.filter((m) => whole(m.text));
 }
 /** Handles ↑/↓ for prompt history; true when the key was used. */
 function historyKey(e: KeyboardEvent): boolean {
@@ -707,6 +741,9 @@ function historyKey(e: KeyboardEvent): boolean {
   return true;
 }
 
+/** The agent Shift+Tab asked for last, and when: the host's answer may still be on its way. */
+let agentAsked: { id: string; at: number } | null = null;
+
 input.addEventListener("keydown", (e) => {
   if (mentionKey(e)) return;
   if (historyKey(e)) {
@@ -717,7 +754,12 @@ input.addEventListener("keydown", (e) => {
     e.preventDefault();
     // Alt+Enter: this one message goes the other way (steer ↔ queue) while the agent works.
     submit(e.altKey && !!state?.busy);
-  } else if (e.key === "Escape" && state?.busy) {
+  } else if (e.key === "Escape" && !e.isComposing && (sessionsOpen || bookmarksOpen)) {
+    // An open popover takes the Escape, not the running task.
+    e.preventDefault();
+    sessionsOpen = bookmarksOpen = false;
+    render();
+  } else if (e.key === "Escape" && !e.isComposing && state?.busy) {
     e.preventDefault();
     stop();
   } else if (e.key === "Tab" && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -725,11 +767,15 @@ input.addEventListener("keydown", (e) => {
     const agents = state?.agents ?? [];
     if (agents.length < 2 || input.disabled) return;
     e.preventDefault();
-    const i = agents.findIndex((a) => a.id === state?.selectedAgent);
-    send({ type: "selectAgent", id: agents[(i + 1) % agents.length].id });
+    const asked = agentAsked && performance.now() - agentAsked.at < 1000 ? agentAsked.id : null;
+    const i = agents.findIndex((a) => a.id === (asked ?? state?.selectedAgent));
+    const { id } = agents[(i + 1) % agents.length];
+    agentAsked = { id, at: performance.now() };
+    send({ type: "selectAgent", id });
   }
 });
 input.addEventListener("input", () => {
+  boxHint("");
   draft = input.value;
   persist();
   autosize();
@@ -745,9 +791,23 @@ input.addEventListener("blur", () => closeMention());
 
 // Pasted or dropped images are attached (PNG, JPEG, GIF, WebP).
 const IMAGE_TYPE = /^image\/(png|jpeg|gif|webp)$/;
+/**
+ * Copied cells and formatted text come with a picture of themselves: then the text is what
+ * was copied. Text that only names the image (its address, file name or `<img>`) is not.
+ */
+function hasOwnText(data: DataTransfer, files: File[]): boolean {
+  const text = data.getData("text/plain").trim();
+  if (!text || files.some((f) => f.name === text)) return false;
+  if (!text.includes("\n") && /^(https?|file|data|blob):\S+$|\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(text))
+    return false;
+  const html = data.getData("text/html");
+  if (!html) return true;
+  const { body } = new DOMParser().parseFromString(html, "text/html");
+  return !body.querySelector("img") || !!body.textContent?.trim();
+}
 input.addEventListener("paste", (e) => {
   const files = Array.from(e.clipboardData?.files ?? []).filter((f) => IMAGE_TYPE.test(f.type));
-  if (files.length) {
+  if (files.length && !hasOwnText(e.clipboardData!, files)) {
     e.preventDefault();
     for (const f of files) void attachImageFile(f);
     return;
@@ -939,9 +999,14 @@ function pasteChip(p: Paste): HTMLElement {
   );
 }
 
+/** The paste the view was drawn for: it is drawn once, so it keeps its scroll and selection. */
+let pasteDrawn: Paste | undefined;
+
 function renderPasteView(live: readonly Paste[]): void {
   const p = live.find((x) => x.n === pasteOpen);
   pasteViewEl.hidden = !p || !!subView;
+  if (p === pasteDrawn) return;
+  pasteDrawn = p;
   if (!p) {
     pasteViewEl.replaceChildren();
     return;
@@ -1040,7 +1105,7 @@ asideInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     askAside(asideInput.value);
-  } else if (e.key === "Escape") {
+  } else if (e.key === "Escape" && !e.isComposing) {
     e.preventDefault();
     input.focus();
   }
@@ -1061,13 +1126,15 @@ function openAside(focus: boolean): void {
 function askAside(text: string): void {
   const q = text.trim();
   if (!q || state?.connection.kind !== "connected") return;
+  const typed = asideInput.value.trim();
   if (asideBusy()) {
-    asideInput.value = q;
+    // After a follow-up already typed there, not over it.
+    if (typed !== q) asideInput.value = typed ? `${typed} ${q}` : q;
     openAside(true);
     return;
   }
   send({ type: "askAside", text: q });
-  asideInput.value = "";
+  if (typed === q) asideInput.value = "";
   openAside(false);
 }
 
@@ -1169,9 +1236,15 @@ boxEl.addEventListener("dragover", (e) => {
 boxEl.addEventListener("dragleave", () => boxEl.classList.remove("drop"));
 boxEl.addEventListener("drop", (e) => {
   boxEl.classList.remove("drop");
-  const files = Array.from(e.dataTransfer?.files ?? []).filter((f) => IMAGE_TYPE.test(f.type));
-  if (!files.length) return;
+  const dropped = Array.from(e.dataTransfer?.files ?? []);
+  if (!dropped.length) return;
   e.preventDefault();
+  const files = dropped.filter((f) => IMAGE_TYPE.test(f.type));
+  boxHint(
+    files.length < dropped.length
+      ? "Only PNG, JPEG, GIF and WebP images can be dropped here. Type @ to mention a file."
+      : "",
+  );
   for (const f of files) void attachImageFile(f);
 });
 
@@ -1224,7 +1297,7 @@ async function attachImageFile(f: File): Promise<void> {
     const name = (f.name || "image.png").replace(/[\\/]/g, "_");
     send({ type: "attachImage", name, dataUrl, thumb, width, height });
   } catch {
-    // Not a readable image: nothing to attach.
+    boxHint(`${f.name || "The image"} could not be read, so it was not attached.`);
   }
 }
 
@@ -1239,14 +1312,25 @@ function submit(flip = false) {
   if (!state || state.connection.kind !== "connected") return;
   const delivery = flip ? otherDelivery() : deliveryMode;
   const text = input.value;
-  if (!text.trim()) return;
+  if (!text.trim()) {
+    // The editor's own chip is not something the user asked to send.
+    if (state.attachments.some((a) => !a.auto)) boxHint("Type a message to send with what is attached.");
+    return;
+  }
   const live = livePastes(text);
   // Commands and shell lines take the pasted text in place; a prompt sends it beside the
   // text, so the host can put it in after finding the mentions.
   const full = expandPastes(text);
   const cmd = /^\/([\w.:/-]+)(?:\s+([\s\S]*))?$/.exec(full.trim());
   const known = cmd && (state.commands ?? []).some((c) => c.name === cmd[1]);
-  const builtin = cmd && !cmd[2]?.trim() ? builtinCommand(cmd[1]) : undefined;
+  const args = cmd?.[2]?.trim() ?? "";
+  // Typed out, a built-in runs even when it can do little now (the host says why): it is
+  // never a message for the model. /export takes no words after it.
+  const builtin =
+    cmd && !known && (!args || cmd[1] === "export")
+      ? BUILTIN_COMMANDS.find((b) => b.name === cmd[1])
+      : undefined;
+  let hint = "";
   /** The message went to the session (a prompt or one of OpenCode's commands). */
   let toSession = false;
   // /btw is Sidecar's side question, unless OpenCode has a command of that name.
@@ -1261,8 +1345,10 @@ function submit(flip = false) {
         : { type: "runCommand", name: cmd[1], text: cmd[2] ?? "" },
     );
     toSession = true;
-  } else if (cmd && cmd[1] === "compact" && !cmd[2]) send({ type: "compact" });
-  else if (full.startsWith("!") && full.slice(1).trim())
+  } else if (cmd && cmd[1] === "compact") {
+    send({ type: "compact" });
+    if (args) hint = "OpenCode's compact takes no instructions, so it runs without them.";
+  } else if (full.startsWith("!") && full.slice(1).trim())
     send({ type: "shellCommand", command: full.slice(1).trim() });
   else {
     toSession = true;
@@ -1275,11 +1361,14 @@ function submit(flip = false) {
       ...(live.length ? { pastes: live.map((p) => ({ token: pasteToken(p.n), text: p.text })) } : {}),
     });
     lastSentPastes = live.length ? { text, pastes: live } : null;
+    const before = sentMentions.filter((m) => !picked.some((x) => x.text === m.text));
+    sentMentions = [...picked, ...before].slice(0, SENT_MENTIONS);
   }
   // Going on in the session after a side answer folds its card to one line.
   if (toSession && !asideBusy() && asideAnswered()) collapseAside(true);
   if (live.length) rememberPastes(live.map((p) => p.text));
   input.value = "";
+  boxHint(hint);
   draft = "";
   historyPos = -1;
   mentions = [];
@@ -1356,6 +1445,8 @@ interface MenuOptions {
   maxHeight?: number;
   /** Fixed rows under the scrolling list (sliders, toggles), set apart by a line. */
   footer?: MenuEntry[];
+  /** The same above the list, for a choice the rows below depend on. */
+  header?: MenuEntry[];
 }
 
 const item = (
@@ -1427,7 +1518,6 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
     : null;
   if (filter) menu.append(filter);
   const list = h("div", { className: "menu-list" });
-  menu.append(list);
   const items: HTMLElement[] = [];
   const build = (e: MenuEntry, into: HTMLElement) => {
     if (e.kind === "heading")
@@ -1663,9 +1753,16 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
       into.append(h("div", { className: "menu-row" + (e.checked ? " sel" : "") }, b, starBtn));
     }
   };
+  if (opts.header?.length) {
+    const head = h("div", { className: "menu-head" });
+    for (const e of opts.header) build(e, head);
+    menu.append(head);
+  }
+  menu.append(list);
+  const fixed = items.length;
   for (const e of entries) build(e, list);
-  // Only the list is searched; the footer's rows stay in place.
-  const listItems = items.slice();
+  // Only the list is searched; the rows above and under it stay in place.
+  const listItems = items.slice(fixed);
   const noMatch = h(
     "div",
     { className: "menu-empty", role: "status", "data-testid": "menu-empty" },
@@ -1758,9 +1855,12 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
       focus(Math.max(at, 0));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      // With nothing typed, Enter keeps the entry in use rather than switching to the first.
+      // With nothing typed, Enter keeps the entry in use, if there is one, and picks nothing else.
       const first = listItems.find((x) => !x.hidden && !(x as HTMLButtonElement).disabled);
-      ((filter.value.trim() ? undefined : selected()) ?? first)?.click();
+      const hit = filter.value.trim() ? first : selected();
+      // A slider is set with the arrow keys, so Enter goes to it.
+      if (hit?.classList.contains("slider")) hit.focus();
+      else hit?.click();
     }
   });
   menu.addEventListener("keydown", (e) => {
@@ -1807,8 +1907,9 @@ function openMenu(anchor: HTMLElement, entries: MenuEntry[], opts: MenuOptions =
     filter.focus();
     sel?.scrollIntoView({ block: "nearest" });
   } else {
-    (sel ?? visible()[0] ?? menu).focus();
-    (sel ?? visible()[0])?.scrollIntoView({ block: "nearest" });
+    const start = sel ?? listItems.find((x) => !(x as HTMLButtonElement).disabled) ?? visible()[0];
+    (start ?? menu).focus();
+    start?.scrollIntoView({ block: "nearest" });
   }
 }
 
@@ -1909,8 +2010,9 @@ function confirmDialog(o: {
       }
     });
     document.body.append(backdrop);
-    // Safe first: focus the last choice (the least destructive one).
-    buttons[buttons.length - 1]?.focus();
+    // Safe first: focus the last choice (the least destructive one), or Cancel when that one
+    // is destructive too, so an Enter held a moment too long confirms nothing.
+    (o.choices[o.choices.length - 1]?.danger ? cancel : buttons[buttons.length - 1])?.focus();
   });
 }
 
@@ -2074,9 +2176,10 @@ document.addEventListener("mousedown", () => hideTip(), true);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") hideTip();
   // Ctrl/Cmd+F finds in the conversation (VS Code's own find doesn't reach a side bar view).
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f" && !dialogOpen) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
     e.preventDefault();
-    openFind();
+    // Not behind an open panel or dialog, which covers the chat and keeps the focus.
+    if (!document.querySelector(".modal-backdrop")) openFind();
   }
 });
 
@@ -2239,10 +2342,14 @@ function paintFind(scroll: boolean): void {
 app.append(findEl);
 findInput.addEventListener("input", () => runFind(true));
 findInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
+  if (e.key === "Enter" && !e.isComposing) {
     e.preventDefault();
     stepFind(e.shiftKey ? -1 : 1);
-  } else if (e.key === "Escape") {
+  }
+});
+// On the whole bar: Escape closes it from its buttons too.
+findEl.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !e.isComposing) {
     e.preventDefault();
     e.stopPropagation();
     closeFind();
@@ -2279,6 +2386,8 @@ let mention: {
   requestId: string;
   /** The list is OpenCode's commands for a `/command` being typed. */
   slash?: boolean;
+  /** The items are still those for what was typed before; "pick": Enter waits for the new ones. */
+  stale?: boolean | "pick";
 } | null = null;
 let mentionTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -2306,6 +2415,24 @@ function commandAtCaret(): { query: string } | null {
   return m ? { query: m[1] } : null;
 }
 
+/** Opens the History popover with its search focused, so typing and Escape go to it. */
+function openHistory(): void {
+  sessionsOpen = true;
+  bookmarksOpen = false;
+  sessionQuery = "";
+  send({ type: "refreshSessions" });
+  render();
+  sessionSearch.focus();
+}
+
+/** Opens the Bookmarks popover with the focus in it, so Escape closes it. */
+function openBookmarks(): void {
+  bookmarksOpen = true;
+  sessionsOpen = false;
+  render();
+  (bookmarksEl.querySelector<HTMLElement>("button") ?? bookmarksEl).focus();
+}
+
 /**
  * The TUI's own commands that Sidecar has an action for. OpenCode's server does not list
  * them, so they are added here; a command of the same name from OpenCode wins.
@@ -2327,12 +2454,7 @@ const BUILTIN_COMMANDS: { name: string; description: string; enabled: () => bool
     name: "sessions",
     description: "Open, search or restore earlier sessions",
     enabled: () => true,
-    run: () => {
-      sessionsOpen = true;
-      bookmarksOpen = false;
-      send({ type: "refreshSessions" });
-      render();
-    },
+    run: () => openHistory(),
   },
   {
     name: "export",
@@ -2424,7 +2546,14 @@ function updateMention(): void {
   if (!at) return closeMention();
   if (mention && !mention.slash && mention.start === at.start && mention.query === at.query) return;
   const keep = mention && !mention.slash && mention.start === at.start ? mention.items : [];
-  mention = { start: at.start, query: at.query, items: keep, active: 0, requestId: `m${++requestSeq}` };
+  mention = {
+    start: at.start,
+    query: at.query,
+    items: keep,
+    active: 0,
+    requestId: `m${++requestSeq}`,
+    stale: true,
+  };
   const requestId = mention.requestId;
   clearTimeout(mentionTimer);
   mentionTimer = setTimeout(() => send({ type: "findMentions", query: at.query, requestId }), 60);
@@ -2532,8 +2661,10 @@ function mentionKey(e: KeyboardEvent): boolean {
   }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     m.active = (m.active + (e.key === "ArrowDown" ? 1 : -1) + m.items.length) % m.items.length;
+    m.stale = false; // chosen by eye from the rows that show
     renderMention();
-  } else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") pickMention(m.active);
+  } else if (m.stale && ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab")) m.stale = "pick";
+  else if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") pickMention(m.active);
   else if (e.key === "Escape") closeMention();
   else return false;
   e.preventDefault();
@@ -2698,25 +2829,14 @@ function commandsMenu(): MenuEntry[] {
       () => send({ type: "setPref", key: "autoContext", value: !state?.prefs.autoContext }),
       "pref-auto-context",
     ),
-    item(
-      "Bookmarks…",
-      () => {
-        bookmarksOpen = true;
-        sessionsOpen = false;
-        render();
-      },
-      { icon: "bookmark", sub: "Answers you saved in this workspace" },
-    ),
-    item(
-      "Session history…",
-      () => {
-        sessionsOpen = true;
-        bookmarksOpen = false;
-        send({ type: "refreshSessions" });
-        render();
-      },
-      { icon: "history", sub: "Open, search or restore earlier sessions" },
-    ),
+    item("Bookmarks…", () => openBookmarks(), {
+      icon: "bookmark",
+      sub: "Answers you saved in this workspace",
+    }),
+    item("Session history…", () => openHistory(), {
+      icon: "history",
+      sub: "Open, search or restore earlier sessions",
+    }),
     sep(),
     heading("Model"),
     item("Switch model…", () => openMenu(modelBtn, modelMenu(), modelMenuOptions()), {
@@ -2966,7 +3086,7 @@ function openInstructions(): void {
     dialog,
   );
   const onKey = (e: KeyboardEvent) => {
-    if (dialogOpen) return;
+    if (dialogOpen || e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -3137,6 +3257,7 @@ function openMcpServers(): void {
   };
   let adding = false;
   const add = () => {
+    if (addBtn.disabled) return; // Enter again while the first one is on its way
     const name = nameIn.value.trim();
     const parsed = parseMcpTarget(targetIn.value);
     const why =
@@ -3157,7 +3278,7 @@ function openMcpServers(): void {
   ) as HTMLButtonElement;
   for (const i of [nameIn, targetIn])
     i.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         add();
       }
@@ -3214,7 +3335,7 @@ function openMcpServers(): void {
     dialog,
   );
   const onKey = (e: KeyboardEvent) => {
-    if (dialogOpen) return;
+    if (dialogOpen || e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -3375,9 +3496,10 @@ function openApprovalMenu(): void {
     align: "end",
     title: state?.approval.session === false ? "Approval for the next session" : "Approval",
     maxHeight: 420,
-    footer: [
+    // Above the modes, as it only says where the mode picked next goes.
+    header: [
       slider(
-        "Apply to",
+        "Pick a mode for",
         [
           { value: "session", label: "This session" },
           { value: "folder", label: "This folder" },
@@ -3410,7 +3532,7 @@ function approvalMenu(): MenuEntry[] {
     out.push(note("This session's rules match no mode. Picking one keeps your own rules after it."));
   out.push(
     note(
-      "Agents keep their own limits: Plan still never edits. With This folder, new sessions here start in the mode too.",
+      "Agents keep their own limits: Plan still never edits. A mode picked for this folder is also the one new sessions here start in.",
     ),
     sep(),
     item("Permission rules…", () => openRulesEditor(), {
@@ -3429,7 +3551,7 @@ async function pickMode(mode: ApprovalMode | "default"): Promise<void> {
   if (mode === "auto" && ap.confirmAuto && ap.mode !== "auto") {
     const pick = await confirmDialog({
       title: "Switch to Auto?",
-      body: "The agent edits files, runs commands and fetches pages without asking. rm -rf, force pushes and other destructive commands stay blocked, and the Auto badge stays in the header.",
+      body: "The agent edits files, runs commands and fetches pages without asking. rm -rf, force pushes and other common destructive commands stay blocked, and the Auto badge stays in the header.",
       choices: [
         { value: "always", label: "Switch, and don't ask again", testid: "auto-dont-ask" },
         { value: "auto", label: "Switch to Auto", testid: "auto-confirm" },
@@ -3448,10 +3570,17 @@ async function pickMode(mode: ApprovalMode | "default"): Promise<void> {
 const EFFECT_LABELS: Record<RuleEffect, string> = { allow: "Allow", ask: "Ask", deny: "Deny" };
 
 let rulesEditor: { el: HTMLElement; paint: () => void; before: HTMLElement | null } | null = null;
-/** The session rule being edited (its index in the session's own rules), or null to add one. */
-let ruleEditing: number | null = null;
+/** The session rule being edited and its place among the session's own, or null to add one. */
+let ruleEditing: { at: number; rule: PermissionRule } | null = null;
 /** The saved rule being edited, with its fields as typed. */
 let savedEditing: { id: string; action: string; resource: string } | null = null;
+
+const RULE_ACTION = /^[\w.*?:-]{1,100}$/;
+const RULE_NEEDS = {
+  action: "Pick an action, such as shell or edit.",
+  pattern: "Type a pattern; * matches anything.",
+};
+const RULE_WAIT = "The last change is still being saved. Try again in a moment.";
 
 function ruleRow(
   r: { action: string; resource: string; effect: RuleEffect },
@@ -3520,18 +3649,28 @@ function openRulesEditor(): void {
   const submit = () => {
     const ap = state?.approval;
     if (!ap?.session) return;
+    if (ap.busy) {
+      // The list still lacks the change being saved, so sending it again would undo that.
+      formError.textContent = RULE_WAIT;
+      return;
+    }
     const r = { action: actionIn.value.trim(), resource: patternIn.value.trim(), effect: effectIn.value };
-    if (!/^[\w.*?:-]{1,100}$/.test(r.action)) {
-      formError.textContent = "Pick an action, such as shell or edit.";
+    if (!RULE_ACTION.test(r.action)) {
+      formError.textContent = RULE_NEEDS.action;
       return actionIn.focus();
     }
     if (!r.resource) {
-      formError.textContent = "Type a pattern; * matches anything.";
+      formError.textContent = RULE_NEEDS.pattern;
       return patternIn.focus();
     }
     const rule = r as { action: string; resource: string; effect: RuleEffect };
     const rules = [...ap.rules];
-    if (ruleEditing !== null && ruleEditing < rules.length) rules[ruleEditing] = rule;
+    // Rules may have been removed since Edit was clicked: find the rule, not its old place.
+    const was = ruleEditing?.rule;
+    const same = (x: PermissionRule | undefined) =>
+      !!was && x?.action === was.action && x.resource === was.resource && x.effect === was.effect;
+    const at = ruleEditing && same(rules[ruleEditing.at]) ? ruleEditing.at : rules.findIndex(same);
+    if (at >= 0) rules[at] = rule;
     else rules.push(rule);
     send({ type: "setSessionRules", rules });
     resetForm();
@@ -3544,7 +3683,7 @@ function openRulesEditor(): void {
   });
   for (const f of [actionIn, patternIn])
     f.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         submit();
       }
@@ -3608,7 +3747,7 @@ function openRulesEditor(): void {
   );
   // On the document: a list redrawn under the focus must not leave Escape and Tab unheard.
   const onKey = (e: KeyboardEvent) => {
-    if (dialogOpen) return;
+    if (dialogOpen || e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -3628,10 +3767,15 @@ function openRulesEditor(): void {
     }
   };
   document.addEventListener("keydown", onKey, true);
+  /** The mode's blocked commands are unfolded. */
+  let blockedOpen = false;
+  /** What the saved rules were drawn from: a rule being typed in is not redrawn under the caret. */
+  let savedDrawn: { perms?: SavedPermission[] | null; editing: object | null } | null = null;
 
   function paint(): void {
     const ap = state?.approval;
     if (!ap) return;
+    if (!ap.busy && formError.textContent === RULE_WAIT) formError.textContent = "";
     // A redrawn row's button had the focus: it goes to the same button of the new row.
     const had = document.activeElement as HTMLElement | null;
     const hadList = had && (sessionList.contains(had) || savedList.contains(had)) ? had : null;
@@ -3652,7 +3796,7 @@ function openRulesEditor(): void {
     const label = MODE_LABELS[ap.mode];
     const editRow = (i: number) => () => {
       const r = ap.rules[i];
-      ruleEditing = i;
+      ruleEditing = { at: i, rule: r };
       actionIn.value = r.action;
       patternIn.value = r.resource;
       effectIn.value = r.effect;
@@ -3660,10 +3804,36 @@ function openRulesEditor(): void {
       paint();
       patternIn.focus();
     };
+    const fromMode = (r: PermissionRule) =>
+      ruleRow(r, "mode-rule", [h("span", { className: "rule-from" }, `from ${label}`)]);
+    // Auto blocks many spellings of the same few commands: one row, so the user's rules stay in sight.
+    const blocked = ap.modeRules.filter(
+      (r) => r.action === "shell" && r.effect === "deny" && r.resource !== "*",
+    );
+    const folded = blocked.length > 5 ? blocked : [];
     sessionList.replaceChildren(
-      ...ap.modeRules.map((r) =>
-        ruleRow(r, "mode-rule", [h("span", { className: "rule-from" }, `from ${label}`)]),
-      ),
+      ...ap.modeRules.filter((r) => !folded.includes(r)).map(fromMode),
+      ...(folded.length
+        ? [
+            h(
+              "li",
+              { className: "rule", "data-testid": "mode-blocked" },
+              h(
+                "details",
+                {
+                  open: blockedOpen,
+                  ontoggle: (e: Event) => (blockedOpen = (e.target as HTMLDetailsElement).open),
+                },
+                h(
+                  "summary",
+                  {},
+                  `Common destructive commands blocked by ${label} (${folded.length} patterns)`,
+                ),
+                h("ul", { className: "rules-list" }, ...folded.map(fromMode)),
+              ),
+            ),
+          ]
+        : []),
       ...ap.rules.map((r, i) =>
         ruleRow(r, "session-rule", [
           smallBtn("Edit", "rule-edit", editRow(i), busy || !ap.session),
@@ -3671,7 +3841,7 @@ function openRulesEditor(): void {
             "Remove",
             "rule-delete",
             () => {
-              if (ruleEditing === i) resetForm();
+              if (ruleEditing?.at === i && ruleEditing.rule.resource === r.resource) resetForm();
               send({ type: "setSessionRules", rules: ap.rules.filter((_, j) => j !== i) });
             },
             busy || !ap.session,
@@ -3688,6 +3858,8 @@ function openRulesEditor(): void {
     saveBtn.textContent = ruleEditing === null ? "Add rule" : "Save rule";
     cancelBtn.hidden = ruleEditing === null;
     saveBtn.disabled = busy;
+    if (savedDrawn && savedDrawn.perms === savedPerms && savedDrawn.editing === savedEditing) return;
+    savedDrawn = { perms: savedPerms, editing: savedEditing };
     if (savedPerms === undefined) {
       savedList.replaceChildren();
       savedNote.textContent = "Loading…";
@@ -3718,21 +3890,34 @@ function openRulesEditor(): void {
             p.value = ed.resource;
             a.addEventListener("input", () => (ed.action = a.value));
             p.addEventListener("input", () => (ed.resource = p.value));
+            const error = h("div", {
+              className: "rule-error",
+              role: "alert",
+              "data-testid": "saved-error",
+            });
             const save = () => {
               const action = a.value.trim();
               const resource = p.value.trim();
-              if (!/^[\w.*?:-]{1,100}$/.test(action) || !resource) return;
+              if (!RULE_ACTION.test(action)) {
+                error.textContent = RULE_NEEDS.action;
+                return a.focus();
+              }
+              if (!resource) {
+                error.textContent = RULE_NEEDS.pattern;
+                return p.focus();
+              }
               savedEditing = null;
               savedPerms = undefined;
               send({ type: "updateSavedPermission", id: r.id, action, resource });
               paint();
             };
-            p.addEventListener("keydown", (e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                save();
-              }
-            });
+            for (const f of [a, p])
+              f.addEventListener("keydown", (e) => {
+                if (e.key === "Enter" && !e.isComposing) {
+                  e.preventDefault();
+                  save();
+                }
+              });
             return h(
               "li",
               { className: "rule editing", "data-testid": "saved-permission" },
@@ -3744,6 +3929,7 @@ function openRulesEditor(): void {
                 savedEditing = null;
                 paint();
               }),
+              error,
             );
           }
           return ruleRow({ ...r, effect: "allow" }, "saved-permission", [
@@ -3812,8 +3998,10 @@ function openProviders(): void {
   }) as HTMLInputElement;
   search.addEventListener("input", () => paint());
   search.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
+      // With nothing typed the first row is only the first popular provider, not a choice.
+      if (!search.value.trim()) return;
       availableList.querySelector<HTMLButtonElement>("button:not(:disabled)")?.click();
     }
   });
@@ -3885,7 +4073,7 @@ function openProviders(): void {
     dialog,
   );
   const onKey = (e: KeyboardEvent) => {
-    if (dialogOpen) return;
+    if (dialogOpen || e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -3919,7 +4107,7 @@ function openProviders(): void {
     const had = document.activeElement as HTMLElement | null;
     const key =
       had && (connectedList.contains(had) || availableList.contains(had))
-        ? `${had.closest<HTMLElement>(".msg.assistant")?.dataset.id ?? ""} ${had.dataset.testid ?? ""}`
+        ? { id: had.closest<HTMLElement>("[data-id]")?.dataset.id ?? "", testid: had.dataset.testid ?? "" }
         : null;
     const busy = v?.busy ?? null;
     status.hidden = !busy;
@@ -4016,7 +4204,7 @@ function openProviders(): void {
     if (key)
       queueMicrotask(() => {
         if (had?.isConnected) return;
-        const [id, testid] = key.split(" ");
+        const { id, testid } = key;
         const row = dialog.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
         const same = row?.querySelector<HTMLButtonElement>(`[data-testid="${CSS.escape(testid)}"]`);
         (same && !same.disabled ? same : search).focus();
@@ -4127,11 +4315,11 @@ function openAgents(o: { import?: boolean } = {}): void {
     dialog,
   );
   const onKey = (e: KeyboardEvent) => {
-    if (dialogOpen) return;
+    if (dialogOpen || e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      if (page !== "list" && !saving) showList();
+      if (page !== "list" && !saving) void leaveForm(showList);
       else if (page === "list") close();
     } else if (e.key === "Tab") {
       const f = Array.from(dialog.querySelectorAll<HTMLElement>("button, input, select, textarea")).filter(
@@ -4225,6 +4413,26 @@ function openAgents(o: { import?: boolean } = {}): void {
     );
   }
 
+  /** The form's fields as text, and what they were when it opened. */
+  const formValues = () =>
+    Array.from(body.querySelectorAll<HTMLInputElement>("input, select, textarea"), (x) => x.value).join("\0");
+  let formOpened = "";
+  /** Goes on to `next`, after asking when that throws away what was typed in the form. */
+  async function leaveForm(next: () => void): Promise<void> {
+    if (page === "form" && !saving && formValues() !== formOpened) {
+      const pick = await confirmDialog({
+        title: "Discard your changes?",
+        body: "What you typed for this agent is not saved.",
+        choices: [
+          { value: "discard", label: "Discard", danger: true, testid: "agent-discard" },
+          { value: "keep", label: "Keep editing", testid: "agent-keep" },
+        ],
+      });
+      if (pick !== "discard") return;
+    }
+    next();
+  }
+
   function showList(): void {
     page = "list";
     title.textContent = "Agents";
@@ -4242,7 +4450,7 @@ function openAgents(o: { import?: boolean } = {}): void {
     const had = document.activeElement as HTMLElement | null;
     const key =
       had && body.contains(had)
-        ? `${had.closest<HTMLElement>(".msg.assistant")?.dataset.id ?? ""} ${had.dataset.testid ?? ""}`
+        ? { id: had.closest<HTMLElement>("[data-id]")?.dataset.id ?? "", testid: had.dataset.testid ?? "" }
         : null;
     const list = h("ul", { className: "rules-list", "data-testid": "agents-list" });
     const note = h("p", { className: "rules-note", "data-testid": "agents-note" });
@@ -4325,7 +4533,7 @@ function openAgents(o: { import?: boolean } = {}): void {
     );
     if (key)
       queueMicrotask(() => {
-        const [id, testid] = key.split(" ");
+        const { id, testid } = key;
         const row = dialog.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"]`);
         const same = row?.querySelector<HTMLButtonElement>(`[data-testid="${CSS.escape(testid)}"]`);
         (same && !same.disabled ? same : dialog).focus();
@@ -4542,7 +4750,7 @@ function openAgents(o: { import?: boolean } = {}): void {
       "Save and open in editor",
     );
     nameIn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         void save(false);
       }
@@ -4596,7 +4804,7 @@ function openAgents(o: { import?: boolean } = {}): void {
     foot.replaceChildren(
       h(
         "button",
-        { className: "btn subtle", "data-testid": "agent-cancel", onclick: () => showList() },
+        { className: "btn subtle", "data-testid": "agent-cancel", onclick: () => void leaveForm(showList) },
         "Cancel",
       ),
       openBtn,
@@ -4604,6 +4812,7 @@ function openAgents(o: { import?: boolean } = {}): void {
     );
     paintVariants();
     paintOverride();
+    formOpened = formValues();
     (a ? descIn : nameIn).focus();
     formResult = (r) => {
       saving = false;
@@ -4809,7 +5018,7 @@ function openAgents(o: { import?: boolean } = {}): void {
       for (const it of p?.items ?? []) if (it.checked) checked.add(it.key);
       paintImport();
     },
-    showImport,
+    showImport: () => void leaveForm(showImport),
   };
   if (o.import) showImport();
   else paint();
@@ -5649,6 +5858,20 @@ function renderHeader(s: ViewState) {
       )
     : null;
   paintApproval(s);
+  // State comes all the time while the agent works: the header is rebuilt only when it
+  // changes, and a keyboard user's focus goes to the same button of the new one.
+  const sig = JSON.stringify([
+    title,
+    !!s.currentSession,
+    branch,
+    connected,
+    statusTitle,
+    bookmarksOpen,
+    sessionsOpen,
+  ]);
+  if (sig === headerSignature) return;
+  headerSignature = sig;
+  const had = headerEl.querySelector<HTMLElement>(":focus-visible")?.dataset.testid;
   headerEl.replaceChildren(
     titleEl,
     branchEl ?? "",
@@ -5662,10 +5885,9 @@ function renderHeader(s: ViewState) {
         "Bookmarks",
         "bookmarks-button",
         () => {
-          bookmarksOpen = !bookmarksOpen;
-          sessionsOpen = false;
+          if (!bookmarksOpen) return openBookmarks();
+          bookmarksOpen = false;
           render();
-          if (bookmarksOpen) bookmarksEl.querySelector<HTMLElement>("button")?.focus();
         },
         bookmarksOpen,
       ),
@@ -5674,14 +5896,9 @@ function renderHeader(s: ViewState) {
         "Session history",
         "history-button",
         () => {
-          sessionsOpen = !sessionsOpen;
-          bookmarksOpen = false;
-          if (sessionsOpen) {
-            sessionQuery = "";
-            send({ type: "refreshSessions" });
-          }
+          if (!sessionsOpen) return openHistory();
+          sessionsOpen = false;
           render();
-          if (sessionsOpen) sessionsEl.querySelector<HTMLInputElement>("input")?.focus();
         },
         sessionsOpen,
       ),
@@ -5697,9 +5914,15 @@ function renderHeader(s: ViewState) {
       statusText,
     ),
   );
+  if (had) headerEl.querySelector<HTMLElement>(`[data-testid="${had}"]`)?.focus();
 }
+let headerSignature = "";
 
+/** Edits the title in place: Enter or a click elsewhere saves it, Escape cancels. */
 function startRename(current: string): void {
+  const titleBtn = headerEl.querySelector<HTMLElement>(".p-title");
+  if (!titleBtn) return;
+  const session = state?.currentSession?.id;
   renaming = true;
   const field = h("input", {
     className: "p-rename",
@@ -5710,27 +5933,32 @@ function startRename(current: string): void {
   }) as HTMLInputElement;
   field.value = current;
   let done = false;
-  const finish = (save: boolean) => {
+  const finish = (save: boolean, focus: boolean) => {
     if (done) return;
     done = true;
     renaming = false;
     const next = field.value.trim();
-    if (save && next && next !== current) send({ type: "renameSession", title: next });
+    // Not when another session was opened meanwhile: the host renames the open one.
+    if (save && next && next !== current && state?.currentSession?.id === session)
+      send({ type: "renameSession", title: next });
+    // Only the field is swapped, so a click that ended the rename still reaches its button.
+    field.replaceWith(titleBtn);
     if (state) renderHeader(state);
-    headerEl.querySelector<HTMLElement>(".p-title")?.focus();
+    if (focus) headerEl.querySelector<HTMLElement>(".p-title")?.focus();
   };
   field.addEventListener("keydown", (e) => {
+    if (e.isComposing) return; // Enter and Escape belong to the input method
     if (e.key === "Enter") {
       e.preventDefault();
-      finish(true);
+      finish(true, true);
     } else if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
-      finish(false);
+      finish(false, true);
     }
   });
-  field.addEventListener("blur", () => finish(false));
-  headerEl.querySelector(".p-title")?.replaceWith(field);
+  field.addEventListener("blur", () => finish(true, false));
+  titleBtn.replaceWith(field);
   field.focus();
   field.select();
 }
@@ -6033,6 +6261,8 @@ const archivedToggle = h("button", {
 });
 sessionsEl.append(archivedToggle);
 
+let sessionsSignature = "";
+
 /**
  * History popover: a search field and this workspace's sessions, each with Archive;
  * or, switched at the bottom, the archived ones with Restore.
@@ -6044,6 +6274,18 @@ function renderSessions(s: ViewState) {
   const q = sessionQuery.trim().toLowerCase();
   const source = historyArchived ? (s.archivedSessions ?? []) : s.sessions;
   const matches = source.filter((x) => !q || x.title.toLowerCase().includes(q));
+  // Rebuilt only when a row changes; the focus goes to the same button of the same session.
+  const sig = JSON.stringify([
+    historyArchived,
+    s.archivedSessions === null,
+    s.sessions.length > 0,
+    s.currentSession?.id,
+    matches.map((x) => [x, relativeTime(x.updated)]),
+  ]);
+  if (sig === sessionsSignature) return;
+  sessionsSignature = sig;
+  const had = sessionList.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+  const hadId = had?.closest<HTMLElement>("[data-id]")?.dataset.id;
   const rows: HTMLElement[] = matches.map((sess) => {
     const current = sess.id === s.currentSession?.id;
     const meta = [relativeTime(sess.updated), sess.modelKey?.split("/").pop(), sess.agent]
@@ -6052,11 +6294,12 @@ function renderSessions(s: ViewState) {
     const act = historyArchived ? "Restore" : "Archive";
     return h(
       "li",
-      { className: "session-row" },
+      { className: "session-row", "data-id": sess.id },
       h(
         "button",
         {
           className: "session-item" + (current ? " current" : ""),
+          "data-testid": "session-item",
           "aria-current": current ? "true" : undefined,
           title: `Created ${new Date(sess.created).toLocaleString()}`,
           onclick: () => {
@@ -6126,6 +6369,10 @@ function renderSessions(s: ViewState) {
       ),
     );
   sessionList.replaceChildren(...rows);
+  if (had) {
+    const row = rows.find((x) => x.dataset.id === hadId);
+    (row?.querySelector<HTMLElement>(`[data-testid="${had.dataset.testid}"]`) ?? sessionSearch).focus();
+  }
   archivedToggle.replaceChildren(
     icon(historyArchived ? "history" : "archive"),
     historyArchived ? "Back to sessions" : "Archived sessions",
@@ -6511,7 +6758,14 @@ function renderOnboarding(s: ViewState): HTMLElement {
         extra = [
           h(
             "details",
-            {},
+            {
+              open: openDetails.has("onb:searched"),
+              // Drawn again on every state change: it stays as the user left it.
+              ontoggle: (e: Event) => {
+                if ((e.target as HTMLDetailsElement).open) openDetails.add("onb:searched");
+                else openDetails.delete("onb:searched");
+              },
+            },
             h("summary", { className: "small" }, "Locations searched"),
             h(
               "ul",
@@ -6657,19 +6911,21 @@ function renderInline(nodes: Inline[]): Node[] {
         return h("del", {}, ...renderInline(n.c));
       case "br":
         return h("br");
-      case "link":
+      case "link": {
+        const file = filePathOf(n.href);
         return h(
           "a",
           {
-            href: n.href,
+            href: file === null ? n.href : "#",
             title: n.href,
             onclick: (e: Event) => {
               e.preventDefault();
-              send({ type: "openLink", href: n.href });
+              send(file === null ? { type: "openLink", href: n.href } : { type: "openFile", path: file });
             },
           },
           ...renderInline(n.c),
         );
+      }
     }
   });
 }
@@ -6719,7 +6975,23 @@ function renderBlocks(blocks: Block[], itemId: string, counter = { n: 0 }): Node
         const el = b.ordered
           ? h("ol", b.start !== 1 ? { start: b.start, dir: "auto" } : { dir: "auto" })
           : h("ul", { dir: "auto" });
-        for (const item of b.items) el.append(h("li", {}, ...renderBlocks(item, itemId, counter)));
+        b.items.forEach((item, i) => {
+          const done = b.tasks?.[i] ?? null;
+          el.append(
+            h(
+              "li",
+              done === null ? {} : { className: "task" },
+              done === null
+                ? null
+                : h("span", {
+                    className: "rc box" + (done ? " on" : ""),
+                    role: "img",
+                    "aria-label": done ? "Done" : "To do",
+                  }),
+              ...renderBlocks(item, itemId, counter),
+            ),
+          );
+        });
         return el;
       }
       case "table": {
@@ -7004,6 +7276,12 @@ function changeSub(f: FileChange | undefined): HTMLElement {
   );
 }
 
+/** Text in `el` is selected: the click that ends a drag over it is not meant to open or fold it. */
+function selectingIn(el: Node): boolean {
+  const sel = window.getSelection();
+  return !!sel && !sel.isCollapsed && sel.rangeCount > 0 && sel.getRangeAt(0).intersectsNode(el);
+}
+
 /** A clickable box: Enter and Space work like a click. */
 function clickable(attrs: Attrs, onActivate: () => void, ...children: Array<Node | null>): HTMLElement {
   return h(
@@ -7012,7 +7290,9 @@ function clickable(attrs: Attrs, onActivate: () => void, ...children: Array<Node
       ...attrs,
       role: "button",
       tabindex: "0",
-      onclick: onActivate,
+      onclick: (e: Event) => {
+        if (!selectingIn(e.currentTarget as Node)) onActivate();
+      },
       onkeydown: (e: Event) => {
         const k = (e as KeyboardEvent).key;
         if (k === "Enter" || k === " ") {
@@ -7678,8 +7958,10 @@ function permissionDock(item: PermItem, count: number): HTMLElement {
   const r = item.request;
   const sending = item.status === "sending";
   const ask = permissionAsk(r);
-  const respond = (decision: "once" | "always" | "reject", message?: string) => {
+  const respond = (decision: "once" | "always" | "reject") => {
     if (sending) return;
+    // What was typed for the agent goes with any way of saying no, not only Enter in its field.
+    const message = decision === "reject" ? dockTell.get(r.id)?.trim() : undefined;
     dockTell.delete(r.id);
     send(
       message
@@ -7758,9 +8040,9 @@ function permissionDock(item: PermItem, count: number): HTMLElement {
     tell.value = dockTell.get(r.id) ?? "";
     tell.addEventListener("input", () => dockTell.set(r.id, tell.value));
     tell.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && tell.value.trim()) {
+      if (e.key === "Enter" && !e.isComposing && tell.value.trim()) {
         e.preventDefault();
-        respond("reject", tell.value.trim());
+        respond("reject");
       }
     });
     parts.push(tell, h("div", { className: "esc" }, sending ? "Sending…" : "Esc to cancel"));
@@ -7838,12 +8120,19 @@ function answered(field: FormField, v: FormAnswer[string] | undefined): boolean 
 function questionDock(item: FormItem, count: number): HTMLElement {
   const form = item.form;
   const sending = item.status === "sending";
-  const answers: FormAnswer = { ...(formDrafts.get(form.id) ?? {}) };
-  for (const f of form.fields) {
-    const d = fieldValue(f, answers);
-    if (f.type !== "external" && answers[f.key] === undefined && d !== undefined) answers[f.key] = d;
-  }
-  const fields = form.fields.filter((f) => !(f.type !== "external" && f.hidden) && fieldActive(f, answers));
+  // Read again whenever they are needed: typing changes the draft without redrawing the dock.
+  const current = (): FormAnswer => {
+    const out: FormAnswer = { ...(formDrafts.get(form.id) ?? {}) };
+    for (const f of form.fields) {
+      const d = fieldValue(f, out);
+      if (f.type !== "external" && out[f.key] === undefined && d !== undefined) out[f.key] = d;
+    }
+    return out;
+  };
+  const activeFields = (a: FormAnswer) =>
+    form.fields.filter((f) => !(f.type !== "external" && f.hidden) && fieldActive(f, a));
+  const answers = current();
+  const fields = activeFields(answers);
   const tab = Math.min(dockTab.get(form.id) ?? 0, Math.max(0, fields.length - 1));
   const field = fields[tab];
   const update = (key: string, v: FormAnswer[string] | undefined, advance = false) => {
@@ -7856,14 +8145,42 @@ function questionDock(item: FormItem, count: number): HTMLElement {
   };
   const needed = (f: FormField) =>
     f.type !== "external" && (choicesOf(f) !== null || (f as { required?: boolean }).required === true);
-  const ready = !sending && fields.every((f) => !needed(f) || answered(f, answers[f.key]));
+  /** The first question that still needs an answer, or -1. */
+  const missing = (a: FormAnswer) => activeFields(a).findIndex((f) => needed(f) && !answered(f, a[f.key]));
+  const ready = !sending && missing(answers) < 0;
   const submit = () => {
-    if (!ready) return;
+    if (sending) return;
+    const now = current();
+    const at = missing(now);
+    if (at >= 0) {
+      // Not everything is answered: show the question that is still open.
+      dockTab.set(form.id, at);
+      renderDock(true);
+      return;
+    }
     formErrors.delete(form.id);
     const out: FormAnswer = {};
-    for (const f of fields)
-      if (f.type !== "external" && answers[f.key] !== undefined) out[f.key] = answers[f.key];
+    for (const f of activeFields(now)) {
+      const v = f.type === "external" ? undefined : now[f.key];
+      if (f.type !== "external" && v !== undefined && v !== "") out[f.key] = v;
+    }
     send({ type: "answerForm", formId: form.id, answer: out });
+  };
+  /** Typed answers: the dock is not drawn again for them, so the caret stays put. */
+  const typed = (key: string, v: FormAnswer[string]) => {
+    formDrafts.set(form.id, { ...(formDrafts.get(form.id) ?? {}), [key]: v });
+    dockSignature = dockSig();
+    refreshSubmit();
+  };
+  /** Enter in a text answer: on to the next question, or submit. */
+  const onEnter = (e: KeyboardEvent) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    // An answer can bring up another question, so count them now.
+    if (tab < activeFields(current()).length - 1) {
+      dockTab.set(form.id, tab + 1);
+      renderDock(true);
+    } else submit();
   };
   const cancel = () => {
     if (!sending) send({ type: "cancelForm", formId: form.id });
@@ -7942,10 +8259,21 @@ function questionDock(item: FormItem, count: number): HTMLElement {
       const value = answers[field.key];
       const otherKey = `${form.id}:${field.key}`;
       const custom = "custom" in field && field.custom;
-      const isOther =
-        custom &&
-        (dockOther.has(otherKey) ||
-          (typeof value === "string" && value !== "" && !opts.some((o) => o.value === value)));
+      /** The user's own answer: the text, or the entry of several that is not an option. */
+      const own = (v: FormAnswer[string] | undefined): string =>
+        (Array.isArray(v) ? v : typeof v === "string" ? [v] : []).find(
+          (x) => x !== "" && !opts.some((o) => o.value === x),
+        ) ?? "";
+      const isOther = custom && (dockOther.has(otherKey) || own(value) !== "");
+      const picked = (): string[] => {
+        const v = current()[field.key];
+        return Array.isArray(v) ? v : [];
+      };
+      /** Several answers: the options picked, then the user's own. */
+      const several = (on: (v: string) => boolean, text: string) => [
+        ...opts.map((o) => o.value).filter(on),
+        ...(text ? [text] : []),
+      ];
       const chosen = (v: string) =>
         multi
           ? Array.isArray(value) && value.includes(v)
@@ -7953,13 +8281,16 @@ function questionDock(item: FormItem, count: number): HTMLElement {
             ? String(value) === v
             : value === v && !isOther;
       const pickValue = (v: string) => {
-        dockOther.delete(otherKey);
         if (multi) {
-          const set = new Set(Array.isArray(value) ? value : []);
-          if (set.has(v)) set.delete(v);
-          else set.add(v);
-          update(field.key, [...set]);
-        } else update(field.key, field.type === "boolean" ? v === "true" : v, true);
+          const now = picked();
+          update(
+            field.key,
+            several((x) => now.includes(x) !== (x === v), own(now)),
+          );
+        } else {
+          dockOther.delete(otherKey);
+          update(field.key, field.type === "boolean" ? v === "true" : v, true);
+        }
       };
       const rows = opts.map((o, i) => {
         const on = chosen(o.value);
@@ -7986,10 +8317,15 @@ function questionDock(item: FormItem, count: number): HTMLElement {
           h("span", { className: "n", "aria-hidden": "true" }, String(i + 1)),
         );
       });
-      if (custom && !multi) {
+      if (custom) {
         const act = () => {
-          dockOther.add(otherKey);
-          update(field.key, typeof value === "string" && isOther ? value : undefined);
+          const off = multi && isOther;
+          if (off) dockOther.delete(otherKey);
+          else dockOther.add(otherKey);
+          const text = off ? "" : own(current()[field.key]);
+          const now = picked();
+          update(field.key, multi ? several((x) => now.includes(x), text) : text);
+          if (off) return;
           dockEl.querySelector<HTMLInputElement>('[data-key="other"]')?.focus();
         };
         choices.push({ act });
@@ -7998,14 +8334,17 @@ function questionDock(item: FormItem, count: number): HTMLElement {
             "button",
             {
               className: "q-opt" + (isOther ? " sel" : ""),
-              role: "radio",
+              role: multi ? "checkbox" : "radio",
               "aria-checked": String(!!isOther),
               "data-key": `opt:${field.key}:other`,
               "data-testid": "form-option-other",
               disabled: sending,
               onclick: act,
             },
-            h("span", { className: "rc" + (isOther ? " on" : ""), "aria-hidden": "true" }),
+            h("span", {
+              className: "rc" + (multi ? " box" : "") + (isOther ? " on" : ""),
+              "aria-hidden": "true",
+            }),
             h("span", { className: "q-text" }, h("span", { className: "l" }, "Other")),
             h("span", { className: "n", "aria-hidden": "true" }, String(rows.length + 1)),
           ),
@@ -8028,25 +8367,12 @@ function questionDock(item: FormItem, count: number): HTMLElement {
           "data-testid": "form-other",
           disabled: sending,
         }) as HTMLInputElement;
-        other.value = typeof value === "string" ? value : "";
+        other.value = own(value);
         other.addEventListener("input", () => {
-          const d = { ...(formDrafts.get(form.id) ?? {}) };
-          if (other.value) d[field.key] = other.value;
-          else delete d[field.key];
-          formDrafts.set(form.id, d);
-          dockSignature = "";
-          refreshSubmit();
+          const now = picked();
+          typed(field.key, multi ? several((x) => now.includes(x), other.value) : other.value);
         });
-        other.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            renderDock(true);
-            if (tab < fields.length - 1) {
-              dockTab.set(form.id, tab + 1);
-              renderDock(true);
-            } else submitBtn.click();
-          }
-        });
+        other.addEventListener("keydown", onEnter);
         parts.push(other);
       }
     } else {
@@ -8062,14 +8388,10 @@ function questionDock(item: FormItem, count: number): HTMLElement {
       }) as HTMLInputElement;
       const v = answers[field.key];
       if (v !== undefined) inp.value = String(v);
-      inp.addEventListener("input", () => {
-        const d = { ...(formDrafts.get(form.id) ?? {}) };
-        if (inp.value === "") delete d[field.key];
-        else d[field.key] = numeric ? Number(inp.value) : inp.value;
-        formDrafts.set(form.id, d);
-        dockSignature = "";
-        refreshSubmit();
-      });
+      inp.addEventListener("input", () =>
+        typed(field.key, numeric && inp.value !== "" ? Number(inp.value) : inp.value),
+      );
+      inp.addEventListener("keydown", onEnter);
       parts.push(inp);
     }
   }
@@ -8088,8 +8410,7 @@ function questionDock(item: FormItem, count: number): HTMLElement {
   );
   // Text answers update the button without rebuilding the dock (keeps the caret).
   const refreshSubmit = () => {
-    const d = formDrafts.get(form.id) ?? {};
-    const ok = !sending && fields.every((f) => !needed(f) || answered(f, d[f.key] ?? answers[f.key]));
+    const ok = !sending && missing(current()) < 0;
     submitBtn.classList.toggle("ready", ok);
     submitBtn.setAttribute("aria-disabled", String(!ok));
   };
@@ -8128,7 +8449,6 @@ function questionDock(item: FormItem, count: number): HTMLElement {
   );
 }
 
-/** Shows the first waiting request in place of the message box (or the box again). */
 /**
  * A new permission request or question needs the user first: menus, the @ list,
  * Bookmarks, History and tooltips close so nothing covers it. A confirm dialog the
@@ -8148,10 +8468,101 @@ function closePopovers(): void {
   }
 }
 
-function renderDock(force = false): void {
+// A request takes the message box's place, often while the user is typing: the next Space,
+// Enter or digit must not answer something they have not seen. It takes keys only after a
+// pause in them, and clicks only a moment after it appears. What is typed until then goes to
+// the draft.
+
+const DOCK_GUARD_MS = 700;
+let dockGuarded = false;
+/** The words typed meanwhile were meant for the message box. */
+let dockGuardTyping = false;
+let dockGuardTimer = 0;
+let dockShownAt = -Infinity;
+/** The last key or click anywhere in the panel. */
+let lastInputAt = -Infinity;
+let lastPointerAt = -Infinity;
+for (const type of ["keydown", "pointerdown"] as const)
+  window.addEventListener(type, () => (lastInputAt = performance.now()), true);
+// A mouse on its way to something else (Stop, say) may click just as the request appears there.
+window.addEventListener("pointermove", () => (lastPointerAt = performance.now()), {
+  capture: true,
+  passive: true,
+});
+// The dock is as tall as the room for the chat at most (see .bottom). Not the chat's own
+// height: its padding makes room for the dock, so the two would hold each other tall.
+const fitDock = new ResizeObserver(() =>
+  bottomEl.style.setProperty("--chat-height", `${app.clientHeight - scroller.offsetTop}px`),
+);
+fitDock.observe(app);
+fitDock.observe(scroller);
+
+function guardDock(typing: boolean): void {
+  dockGuarded = true;
+  dockGuardTyping = typing;
+  dockEl.focus();
+  armDockLater();
+}
+function armDockLater(): void {
+  clearTimeout(dockGuardTimer);
+  dockGuardTimer = window.setTimeout(() => {
+    dockGuarded = false;
+    // The focus stays where the user moved it meanwhile.
+    if (!dockEl.hidden && document.activeElement === dockEl) dockChoice()?.focus();
+  }, DOCK_GUARD_MS);
+}
+const dockChoice = () =>
+  dockEl.querySelector<HTMLElement>(".opt-row.sel, .q-opt.sel, .q-opt, .opt-row, input");
+dockEl.addEventListener(
+  "keydown",
+  (e) => {
+    if (!dockGuarded) return;
+    armDockLater();
+    if (e.key === "Tab") return;
+    e.stopPropagation();
+    // AltGr types characters, though it reads as Ctrl+Alt.
+    const shortcut = (e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState("AltGraph");
+    // Copy and the like still work, but Ctrl+Enter must not press a button.
+    if (shortcut && e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    if (shortcut || !dockGuardTyping || e.isComposing || input.disabled) return;
+    const at = input.selectionStart;
+    const end = input.selectionEnd;
+    if (e.key.length === 1) input.setRangeText(e.key, at, end, "end");
+    else if (e.key === "Enter" && e.shiftKey) input.setRangeText("\n", at, end, "end");
+    else if (e.key === "Backspace") {
+      // The whole character: an emoji is two units long.
+      const last = Array.from(input.value.slice(0, at)).at(-1)?.length ?? 0;
+      input.setRangeText("", at === end ? at - last : at, end, "end");
+    } else return;
+    draft = input.value;
+    persist();
+  },
+  true,
+);
+dockEl.addEventListener(
+  "click",
+  (e) => {
+    if (performance.now() - dockShownAt >= DOCK_GUARD_MS) return;
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
+
+/** Focus in a dialog, or in a text field other than the message box: a request leaves it there. */
+function busyElsewhere(): boolean {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || el === input || dockEl.contains(el)) return false;
+  if (el.closest('[aria-modal="true"]')) return true;
+  return el.matches("input, textarea") && el.offsetParent !== null;
+}
+
+/** What the dock shows; it is drawn again only when this changes. */
+function dockSig(): string {
   const reqs = pendingRequests();
   const req = reqs[0];
-  const sig = JSON.stringify([
+  return JSON.stringify([
     req?.id,
     req?.status,
     reqs.length,
@@ -8162,8 +8573,18 @@ function renderDock(force = false): void {
     state?.subagents.map((v) => [v.sessionID, v.agent, v.title]),
     state?.locale,
   ]);
+}
+
+/** Shows the first waiting request in place of the message box (or the box again). */
+function renderDock(force = false): void {
+  const reqs = pendingRequests();
+  const req = reqs[0];
+  const sig = dockSig();
   if (!force && sig === dockSignature) return;
   dockSignature = sig;
+  // Read before the box hides, which can take the focus from it.
+  const active = document.activeElement;
+  const inDock = active instanceof HTMLElement && dockEl.contains(active);
   boxEl.hidden = !!req;
   dockEl.hidden = !req;
   if (!req) {
@@ -8171,28 +8592,60 @@ function renderDock(force = false): void {
       delete dockEl.dataset.req;
       dockEl.replaceChildren();
       dockCollapsed = false;
-      if (!input.disabled) input.focus();
+      // Words may have gone to the draft while the box was away.
+      autosize();
+      if (state) renderComposer(state);
+      if (!input.disabled && !busyElsewhere()) input.focus();
     }
     return;
   }
-  const active = document.activeElement;
-  const focusKey = active instanceof HTMLElement && dockEl.contains(active) ? active.dataset.key : undefined;
+  const focusKey = inDock ? active.dataset.key : undefined;
   const fresh = dockEl.dataset.req !== req.id;
+  // Words typed into a request that is gone already still belong to the draft.
+  const typing = active === input || (inDock && dockGuarded && dockGuardTyping);
+  const now = performance.now();
+  const guard =
+    fresh &&
+    (active instanceof HTMLInputElement ||
+      active instanceof HTMLTextAreaElement ||
+      now - lastInputAt < DOCK_GUARD_MS);
   if (fresh) {
     dockCollapsed = false;
     closePopovers();
+    if (guard || now - lastPointerAt < DOCK_GUARD_MS) dockShownAt = now;
   }
+  // The caret and the scrolled places survive a redraw of the same request.
+  const caret = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null;
+  const scrollers = [".dock", ".cmd"];
+  const scrolled = fresh ? [] : scrollers.map((q) => dockEl.querySelector(q)?.scrollTop ?? 0);
   dockEl.dataset.req = req.id;
   dockEl.replaceChildren(
     req.kind === "permission" ? permissionDock(req, reqs.length) : questionDock(req, reqs.length),
   );
-  const target =
-    (focusKey &&
-      Array.from(dockEl.querySelectorAll<HTMLElement>("[data-key]")).find(
-        (n) => n.dataset.key === focusKey,
-      )) ||
-    (fresh ? dockEl.querySelector<HTMLElement>(".opt-row.sel, .q-opt.sel, .q-opt, .opt-row, input") : null);
-  target?.focus();
+  // A cut-off command can look like a whole one: say that there is more to read.
+  const cmd = dockEl.querySelector<HTMLElement>(".cmd");
+  if (cmd && cmd.scrollHeight > cmd.clientHeight + 1)
+    cmd.after(
+      h(
+        "div",
+        { className: "cmd-more", "data-testid": "cmd-more" },
+        `Scroll to read the whole command (${plural(lineCount(cmd.textContent ?? ""), "line")})`,
+      ),
+    );
+  scrolled.forEach((top, i) => {
+    const el = dockEl.querySelector(scrollers[i]);
+    if (el) el.scrollTop = top;
+  });
+  if (fresh && busyElsewhere()) return;
+  if (guard) return guardDock(typing);
+  const same = focusKey
+    ? Array.from(dockEl.querySelectorAll<HTMLElement>("[data-key]")).find((n) => n.dataset.key === focusKey)
+    : undefined;
+  // An answer that went with its question leaves the focus to the next one's.
+  const target = same ?? (fresh || focusKey ? dockChoice() : null);
+  target?.focus({ preventScroll: !!same });
+  if (same instanceof HTMLInputElement && caret && caret[0] !== null)
+    same.setSelectionRange(caret[0], caret[1]);
 }
 
 /** Timeline row for a permission: waiting, or how it was answered. */
@@ -8256,7 +8709,10 @@ function renderFormRow(item: FormItem): HTMLElement {
       const v = answer[f.key];
       const opts = choicesOf(f);
       const picked = (x: string) => (Array.isArray(v) ? v.includes(x) : String(v) === x);
-      const custom = typeof v === "string" && opts && !opts.some((o) => o.value === v) ? v : null;
+      const custom =
+        (Array.isArray(v) ? v : typeof v === "string" ? [v] : []).find(
+          (x) => opts && !opts.some((o) => o.value === x),
+        ) ?? null;
       return h(
         "div",
         { className: "qa" },
@@ -8524,7 +8980,8 @@ function stuckSuggestion(v: StuckView): string {
 /** Steer…: the message box switches to steer and offers the suggestion (selected, to edit or send). */
 function steerStuck(v: StuckView): void {
   deliveryMode = "steer";
-  if (!input.value.trim()) {
+  const suggest = !input.value.trim();
+  if (suggest) {
     input.value = stuckSuggestion(v);
     draft = input.value;
     autosize();
@@ -8532,7 +8989,8 @@ function steerStuck(v: StuckView): void {
   persist();
   if (state) renderComposer(state);
   input.focus();
-  input.setSelectionRange(0, input.value.length);
+  // Only the suggestion is selected: the next key must not replace the user's own words.
+  input.setSelectionRange(suggest ? 0 : input.value.length, input.value.length);
 }
 
 /** Dismissed, or the agent moved on: the card goes. */
@@ -8615,6 +9073,9 @@ function subagentStuck(v: SubagentView): HTMLElement | null {
 // that fade out and open on click. ↺ rewinds the session to just before it. With
 // the `stickyPrompt` setting, the prompt of the turn being read stays pinned.
 
+const REWIND_TIP = "Rewind to before this prompt";
+const REWIND_BUSY = "Stop the task to rewind";
+
 function renderPrompt(item: Extract<TranscriptItem, { kind: "user" }>): HTMLElement {
   const key = `${item.id}:open`;
   const open = openDetails.has(key);
@@ -8634,7 +9095,7 @@ function renderPrompt(item: Extract<TranscriptItem, { kind: "user" }>): HTMLElem
       "data-testid": "prompt",
       "data-key": key,
       onclick: (e: Event) => {
-        if ((e.target as Element).closest("button, a")) return;
+        if ((e.target as Element).closest("button, a") || selectingIn(bubble)) return;
         toggle();
       },
       onkeydown: (e: Event) => {
@@ -8680,7 +9141,7 @@ function renderPrompt(item: Extract<TranscriptItem, { kind: "user" }>): HTMLElem
             "button",
             {
               className: "rw",
-              "data-tip": busy ? "Stop the task to rewind" : "Rewind to before this prompt",
+              "data-tip": busy ? REWIND_BUSY : REWIND_TIP,
               "aria-label": "Rewind to before this prompt",
               "data-testid": "rewind",
               disabled: busy,
@@ -8792,7 +9253,13 @@ new ResizeObserver(() => scheduleMeasure()).observe(scroller);
 // message (with anything typed in the box), asking the agent to revise the plan.
 
 /** The comment being written (or edited, `editing` = its id). */
-let planDraft: { itemId: string; quote: string; note: string; editing: string | null } | null = null;
+let planDraft: {
+  sessionID: string;
+  itemId: string;
+  quote: string;
+  note: string;
+  editing: string | null;
+} | null = null;
 
 /** The final answer of a turn whose last step ran on a planning agent. */
 function isPlanAnswer(item: Extract<TranscriptItem, { kind: "assistant" }>): boolean {
@@ -8937,7 +9404,14 @@ function planNoteCard(c: PlanComment): HTMLElement {
           "data-testid": "plan-note-edit",
           "data-key": `plan-edit:${c.id}`,
           onclick: () => {
-            planDraft = { itemId: c.itemId, quote: c.quote, note: c.note, editing: c.id };
+            keepPlanDraft();
+            planDraft = {
+              sessionID: c.sessionID,
+              itemId: c.itemId,
+              quote: c.quote,
+              note: c.note,
+              editing: c.id,
+            };
             refreshPlanItem(c.itemId, true);
           },
         },
@@ -9017,8 +9491,13 @@ function planDraftCard(d: NonNullable<typeof planDraft>): HTMLElement {
 
 /** Opens a comment on a plan answer: on `quote`, or on the whole plan when it is empty. */
 function startPlanComment(itemId: string, quote: string): void {
+  const sessionID = state?.currentSession?.id;
+  if (!sessionID) return;
+  // A note being written moves to the new passage of the same plan; any other one is kept.
+  if (planDraft && (planDraft.editing || planDraft.itemId !== itemId)) keepPlanDraft();
   const prev = planDraft;
   planDraft = {
+    sessionID,
     itemId,
     quote,
     note: prev?.itemId === itemId && !prev.editing ? prev.note : "",
@@ -9036,16 +9515,20 @@ function cancelPlanDraft(): void {
   if (d) refreshPlanItem(d.itemId);
 }
 
+/** Saves a comment with text in it before something else takes its place. */
+function keepPlanDraft(): void {
+  if (planDraft?.note.trim()) savePlanDraft();
+}
+
 function savePlanDraft(): void {
   const d = planDraft;
-  const sid = state?.currentSession?.id;
-  if (!d || !sid || !d.note.trim()) return;
+  if (!d || !d.note.trim()) return;
   if (d.editing) {
     planComments = planComments.map((c) => (c.id === d.editing ? { ...c, note: d.note.trim() } : c));
   } else {
     const c: PlanComment = {
       id: `pc${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-      sessionID: sid,
+      sessionID: d.sessionID,
       itemId: d.itemId,
       quote: d.quote,
       note: d.note.trim(),
@@ -9144,8 +9627,11 @@ function discardPlanComments(): void {
  * box stays there; the comments go on their own.
  */
 function sendPlanFeedback(): void {
+  if (!state || state.connection.kind !== "connected") return;
+  // The comment still being written is sent with the others.
+  if (planDraft?.sessionID === state.currentSession?.id) keepPlanDraft();
   const list = sessionPlanComments();
-  if (!list.length || !state || state.connection.kind !== "connected") return;
+  if (!list.length) return;
   const typed = input.value;
   const own = /^\s*[/!]/.test(typed);
   const text = planFeedback(list, own ? "" : typed);
@@ -9490,6 +9976,17 @@ function unreadableRow(itemId: string, reason: string): HTMLElement {
 // the next ones, keeping the reader's place; messages that did not load leave the
 // session read-only with Retry.
 
+/** The first entry on screen that is also in `ids`, and its place. */
+function readingPlace(ids: Set<string>): { id: string; top: number } | null {
+  const view = scroller.getBoundingClientRect();
+  for (const el of listEl.querySelectorAll<HTMLElement>("[data-id]")) {
+    const r = el.getBoundingClientRect();
+    if (!el.hidden && r.bottom > view.top && ids.has(el.dataset.id!))
+      return { id: el.dataset.id!, top: r.top - view.top };
+  }
+  return null;
+}
+
 /** The first message on screen and its place, kept across the reload Load earlier makes. */
 let historyAnchor: { id: string; top: number } | null = null;
 let historySig = "";
@@ -9630,16 +10127,22 @@ function place(item: TranscriptItem, el: HTMLElement, lay: Layout = layout, root
   }
   const timeline = lay.timeline ?? openTurn(null, lay, root);
   if (state?.prefs.activity === "grouped" && groupable(item)) {
-    const last = timeline.lastElementChild as HTMLElement | null;
+    // Hidden rows (a reply part of only whitespace) don't end a run of calls: they join it.
+    const blank: HTMLElement[] = [];
+    let last = timeline.lastElementChild as HTMLElement | null;
+    while (last?.hidden) {
+      blank.unshift(last);
+      last = last.previousElementSibling as HTMLElement | null;
+    }
     if (last?.classList.contains("tl-group")) {
-      last.querySelector(".grp-body")!.append(el);
+      last.querySelector(".grp-body")!.append(...blank, el);
       updateGroup(last);
       return;
     }
     if (last?.dataset.groupable === "1") {
       const group = makeGroup(last.dataset.id ?? "");
       last.replaceWith(group);
-      group.querySelector(".grp-body")!.append(last, el);
+      group.querySelector(".grp-body")!.append(last, ...blank, el);
       updateGroup(group);
       return;
     }
@@ -9710,6 +10213,32 @@ function updateGroup(group: HTMLElement): void {
     );
 }
 
+/** The entry the mouse is pressed in, and whether it changed meanwhile. */
+let heldEl: HTMLElement | null = null;
+let heldDirty = false;
+listEl.addEventListener("pointerdown", (e) => {
+  if (e.button === 0) heldEl = (e.target as Element).closest<HTMLElement>("[data-id]");
+});
+function releaseHeld(): void {
+  const id = heldEl?.dataset.id;
+  const dirty = heldDirty;
+  heldEl = null;
+  heldDirty = false;
+  if (dirty && id) scheduleItems([id]);
+}
+// The click comes right after the release, before a timer.
+for (const type of ["pointerup", "pointercancel", "blur"] as const)
+  window.addEventListener(type, () => setTimeout(releaseHeld, 0));
+
+/**
+ * Draws an entry that changed on its own. Replaced between press and release, a button never
+ * gets its click, so the pressed entry waits for the release.
+ */
+function redrawItem(id: string): void {
+  if (heldEl && itemEls.get(id) === heldEl) heldDirty = true;
+  else renderItemById(id);
+}
+
 function renderItemById(id: string) {
   const tr = shown();
   const item = tr.get(id);
@@ -9731,6 +10260,11 @@ function renderItemById(id: string) {
   if (prev) prev.replaceWith(el);
   else place(item, el);
   itemEls.set(id, el);
+  // Text came into a hidden part inside a group of calls: it stands on its own now.
+  if (prev?.hidden && !el.hidden && el.closest(".tl-group")) {
+    renderAllItems();
+    return;
+  }
   const group = el.parentElement?.closest<HTMLElement>(".tl-group");
   if (group) updateGroup(group);
   if (item.kind === "turn-meta" && !subView) {
@@ -9743,12 +10277,13 @@ function renderItemById(id: string) {
       }
     }
   }
-  if (!prev && item.kind === "assistant") {
+  // A new prompt or reply changes which answer before it is final (its buttons).
+  if (!prev && (item.kind === "assistant" || item.kind === "user")) {
     for (let j = tr.indexOf(id) - 1; j >= 0; j--) {
       const before = tr.items[j];
       if (before.kind === "user") break;
       if (before.kind === "assistant") {
-        if (itemEls.has(before.id)) renderItemById(before.id);
+        if (itemEls.has(before.id)) redrawItem(before.id);
         break;
       }
     }
@@ -9857,7 +10392,7 @@ function scheduleItems(ids: Iterable<string>) {
     frame = 0;
     const ids = [...dirtyItems];
     dirtyItems.clear();
-    for (const id of ids) renderItemById(id);
+    for (const id of ids) redrawItem(id);
     if (ids.length && state) renderEmpty(state);
     // Only redrawn prompts need measuring: a streamed frame never touches the rest.
     for (const id of ids) {
@@ -10408,6 +10943,7 @@ function renderPending(s: ViewState) {
                 : "Send it when this task ends instead",
             "aria-label": `${p.delivery === "queue" ? "Steer" : "Queue"}: ${p.text.slice(0, 40)}`,
             "data-testid": "pending-switch",
+            "data-key": `pending-switch:${p.id}`,
             onclick: () =>
               send({ type: "setDelivery", id: p.id, delivery: p.delivery === "queue" ? "steer" : "queue" }),
           },
@@ -10418,6 +10954,7 @@ function renderPending(s: ViewState) {
           {
             className: "btn subtle small",
             "aria-label": `${t("edit")}: ${p.text.slice(0, 40)}`,
+            "data-key": `pending-edit:${p.id}`,
             onclick: () => send({ type: "editPending", id: p.id }),
           },
           t("edit"),
@@ -10427,6 +10964,7 @@ function renderPending(s: ViewState) {
           {
             className: "btn subtle small",
             "aria-label": `${t("remove")}: ${p.text.slice(0, 40)}`,
+            "data-key": `pending-remove:${p.id}`,
             onclick: () => send({ type: "removePending", id: p.id }),
           },
           t("remove"),
@@ -10527,7 +11065,9 @@ function renderGoal(s: ViewState) {
   const status = g.status ? GOAL_STATUS[g.status] : null;
   const toggle = () => {
     goalOpen = !goalOpen;
+    const refocus = holdFocus();
     renderGoal(s);
+    refocus();
   };
   goalEl.dataset.status = g.status ?? "unknown";
   goalEl.classList.toggle("open", goalOpen);
@@ -10822,8 +11362,35 @@ let bookmarkSignature = "";
 let lastActivity: "detailed" | "grouped" | null = null;
 let commandsSignature = "";
 let lastBusy: boolean | null = null;
+
+/** Sections whose controls are made again on every state change. */
+const REDRAWN = [changesEl, pendingEl, revertEl, planBarEl, goalEl, subHeaderEl, emptyEl];
+
+/** Remembers the focused control of a redrawn section; the result puts the focus on its new copy. */
+function holdFocus(): () => void {
+  const active = document.activeElement;
+  const box = REDRAWN.find((el) => el.contains(active));
+  if (!box || !(active instanceof HTMLElement)) return () => {};
+  const controls = () => Array.from(box.querySelectorAll<HTMLElement>("button, a[href], summary"));
+  const name = (el: HTMLElement) =>
+    el.dataset.key ?? el.dataset.testid ?? el.getAttribute("aria-label") ?? el.textContent;
+  const key = name(active);
+  const alike = () => controls().filter((el) => name(el) === key);
+  const nth = alike().indexOf(active);
+  const at = controls().indexOf(active);
+  return () => {
+    // Only a focus that went with its control: a request or a dialog may have taken it.
+    if (active.isConnected || document.activeElement !== document.body) return;
+    const now = controls();
+    const next = alike()[nth] ?? now[Math.min(at, now.length - 1)];
+    if (next && !box.hidden) next.focus({ preventScroll: true });
+    else if (!input.disabled && !boxEl.hidden) input.focus({ preventScroll: true });
+  };
+}
+
 function render() {
   if (!state) return;
+  const refocus = holdFocus();
   renderHeader(state);
   rulesEditor?.paint();
   renderStrip(state);
@@ -10891,17 +11458,24 @@ function render() {
     for (const item of transcript.items) if (item.kind === "assistant") scheduleItems([item.id]);
   }
   if (lastBusy !== state.busy) {
-    // Copy and rewind buttons and budget/error actions depend on the running state.
+    // Budget and error actions, the last answer's buttons and Rewind depend on the running
+    // state. Older answers don't: drawing them again would drop the text selected in them.
     lastBusy = state.busy;
-    for (const item of transcript.items)
+    const items = transcript.items;
+    const lastTurn = items.reduce((at, x, i) => (x.kind === "user" ? i : at), -1);
+    items.forEach((item, i) => {
       if (
-        item.kind === "assistant" ||
+        (item.kind === "assistant" && i > lastTurn) ||
         item.kind === "budget" ||
         item.kind === "stuck" ||
-        item.kind === "error" ||
-        item.kind === "user"
+        item.kind === "error"
       )
         scheduleItems([item.id]);
+    });
+    for (const b of listEl.querySelectorAll<HTMLButtonElement>('[data-testid="rewind"]')) {
+      b.disabled = state.busy;
+      b.dataset.tip = state.busy ? REWIND_BUSY : REWIND_TIP;
+    }
   }
   const announce = state.busy
     ? "OpenCode is working"
@@ -10912,6 +11486,7 @@ function render() {
     statusLive.textContent = announce;
     lastAnnounced = announce;
   }
+  refocus();
 }
 
 window.addEventListener("message", (e: MessageEvent) => {
@@ -10925,15 +11500,21 @@ window.addEventListener("message", (e: MessageEvent) => {
       break;
     case "transcript": {
       // After Load earlier messages, the message that was first stays where it was.
-      const anchor =
-        historyAnchor && msg.items.some((i) => i.id === historyAnchor!.id) ? historyAnchor : null;
-      if (anchor) historyAnchor = null;
+      const ids = new Set(msg.items.map((i) => i.id));
+      const earlier = historyAnchor && ids.has(historyAnchor.id) ? historyAnchor : null;
+      if (earlier) historyAnchor = null;
+      // The open session loaded again (after a reconnect, say) keeps a reader who scrolled up
+      // where they are; another session has none of these entries and opens at its end.
+      const anchor = earlier ?? (stickToBottom || subView ? null : readingPlace(ids));
+      const before = transcript.items.length;
       transcript.reset(msg.items);
       renderAllItems(anchor?.id);
       if (state) renderEmpty(state);
       const el = anchor ? itemEls.get(anchor.id) : undefined;
       if (anchor && el) {
         stickToBottom = false;
+        // Earlier messages are not new ones.
+        if (earlier) itemsWhenLeft += transcript.items.length - before;
         scroller.scrollTop +=
           el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.top;
         renderJump();
@@ -11012,9 +11593,12 @@ window.addEventListener("message", (e: MessageEvent) => {
       break;
     case "mentionResults":
       if (mention?.requestId === msg.requestId) {
+        const pick = mention.stale === "pick";
         mention.items = msg.items;
         mention.active = 0;
-        renderMention();
+        mention.stale = false;
+        if (pick && msg.items.length) pickMention(0);
+        else renderMention();
       }
       break;
     case "revealItem": {
@@ -11106,6 +11690,7 @@ window.addEventListener("message", (e: MessageEvent) => {
       lastSentPastes = null;
       input.value = input.value ? `${back}\n${input.value}` : back;
       draft = input.value;
+      for (const m of mentionsIn(back)) if (!mentions.some((x) => x.text === m.text)) mentions.push(m);
       persist();
       autosize();
       input.focus();

@@ -1051,6 +1051,8 @@ export type UiEvent =
        * subagent's request outlives the parent's turn. Absent for replayed history.
        */
       sessionID?: string;
+      /** The turn's file summary and footer as the host has them (live events). */
+      turn?: TranscriptItem[];
     }
   | { type: "session.error"; message: string; error: RawError | null; modelKey: string | null }
   | {
@@ -1112,6 +1114,8 @@ export type UiEvent =
       cost?: number | null;
       agent?: string | null;
       streamMs?: number;
+      /** Live only: "tool-calls" when the run goes on; "stop", "length" or "error" when it is over. */
+      finish?: string;
     }
   | { type: "usage.session"; cost: number; tokens: TokenUsage }
   | { type: "notice"; level: "error" | "info"; text: string };

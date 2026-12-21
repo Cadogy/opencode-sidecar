@@ -225,6 +225,7 @@ describe("event normalization", () => {
         modelKey: "p/m",
         cost: 0.01,
         agent: "build",
+        finish: "stop",
       },
     ]);
   });

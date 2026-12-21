@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+**Permissions**
+
+- **Typing can no longer answer a permission request.** A request that appeared while you were typing took the message box's place with **Yes** focused, so the next Space, Enter or `1` allowed it, and pressing `1` twice also allowed the next request. A request now takes keys only after a short pause, ignores a click right as it appears, and what you type meanwhile goes to your draft.
+- **Long commands can be read before you allow them.** They ran off the top of the panel; now the request scrolls under its title, and a cut-off command says how long it is.
+- **No** and **Escape** send what you typed in **Tell the agent what to do instead**; it was thrown away.
+- **Auto blocks more spellings of destructive commands**: `rm -r -f`, `rm -Recurse -Force`, `sudo rm -rf`, `rmdir /q /s`, `git reset -q --hard`, `git -C … push --force`, `git push origin +main` and others. Patterns cannot cover every way to write a command, so it now says "common destructive commands". Sessions already in Auto get the new list when you pick Auto again or switch the agent.
+- **The permission rules editor** no longer replaces the wrong rule after one was removed, or drops one added quickly after another, and it says what is missing when it cannot save. The approval menu's **Pick a mode for** (this session or this folder) sits above the modes.
+
+**Budget Guard and tasks**
+
+- **The budget survives a reconnect.** The count started again from 0 after the connection dropped or with **Load earlier messages**, and the task could then end at the agent's own step limit again. **Continue once** and **Retry** stay too.
+- **Subagents count toward the cost limit**, and are stopped with the task. Their steps do not count.
+- **Slash commands** such as `/review` also continue past the agent's own step limit.
+- A task that finished on its last allowed step is no longer reported as stopped by the budget.
+- **Retry** repeats what failed, also a command, and never a message that is still waiting. **Stop** works right after sending. No "seems stuck" card while a subagent runs a long build.
+
+**Questions and answers**
+
+- **Submit answers sends what you typed.** After typing an answer the button lit up but did nothing, and an optional text answer was sent empty. **Enter** submits or goes to the next question, and questions with several choices offer **Other** too.
+- **Copy, Insert and links work while a reply is still streaming.** Selecting text in an output or a prompt no longer opens or folds it.
+- **Code in numbered lists** shows whole, also with blank lines or tabs. `C#` headings, `x ** 2`, `<br>`, task boxes and links such as `main.ts:10` show as they should.
+- **Send feedback** on a plan includes the comment you are still writing, and **Steer…** on the stuck card no longer selects your own draft.
+- A scrolled-up chat keeps its place after a reconnect.
+
+**Messages and sessions**
+
+- **A message that could not be sent goes back to the message box**, also `/commands` and `!commands`, instead of being lost.
+- Switching the session or folder while a message is being sent or a session loads no longer mixes the two.
+- `!commands` longer than 15 seconds no longer show an error while they run.
+- When OpenCode stops, the panel offers **Start OpenCode** instead of "Connecting…" forever, and follows a server that moved.
+- A prompt recalled with **↑** keeps its `@` mentions, and the arrow keys stay with the history. Copied spreadsheet cells paste as text, not as a picture.
+- Clicking away from a session rename saves it, and titles stay as you typed them. **Escape** closes History and Bookmarks before it stops the agent.
+- **Enter** in an empty search picks nothing (in the model menu it keeps the model in use).
+- The agent form asks before throwing away what you typed, and confirmations of something destructive start on **Cancel**.
+- `/compact` and `/export` are never sent to the model as a message.
+
+**Reviewing changes**
+
+- **Long sessions are reviewed whole.** With more than 400 messages, files changed earlier were missing from the review and their Keep and Undo decisions were lost.
+- **Undo all leaves your own files alone.** A file you made or changed between prompts was undone (or deleted) as the agent's; it is now marked as changed outside the agent's steps.
+- Undo works on the first line of files with a UTF-8 byte order mark, puts back line endings the agent changed, and restores deleted files exactly.
+- Agent files and AGENTS.md that are not UTF-8 are left alone with a message instead of being damaged. A comment inside an agent's rule list no longer keeps an old rule in force.
+- **Write commit message** leaves out the diff of files that look sensitive, such as `.env`.
+- **Attach file** skips `node_modules` and your excluded folders, and says when its list is cut.
+
 ## 0.2.5 (2026-12-21)
 
 - **Budget Guard's step limit is the one that counts.** With a `steps` limit on the agent in OpenCode's config, a task ended there (after 30 steps, say) even with Budget Guard at 500 or off. Sidecar now continues the task until Budget Guard's own limit, or with no step limit when it is off, counting all of it as one task, and a line in the chat says so. It continues only runs you started in the open session. `opencodeSidecar.budget.continuePastAgentSteps` turns it off; the line then says why the agent stopped.

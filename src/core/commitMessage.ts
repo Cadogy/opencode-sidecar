@@ -2,6 +2,8 @@
 // agent's changes), cut to a size a small model handles, and the repository's recent
 // subjects as examples of its style. The reply is cleaned into a plain message.
 
+import { classifyPath } from "./sensitive";
+
 /** The most diff text a prompt carries, and the most one file may take of it. */
 export const MAX_DIFF_CHARS = 12_000;
 export const MAX_FILE_CHARS = 4_000;
@@ -52,7 +54,7 @@ const LOCKFILE =
 
 /**
  * The diff text for the prompt: each file trimmed and cut to MAX_FILE_CHARS, lockfiles
- * named but not shown, and files past MAX_DIFF_CHARS listed by name only.
+ * and files that look sensitive (.env, keys) named but not shown, and files past MAX_DIFF_CHARS listed by name only.
  */
 export function diffForPrompt(
   sections: readonly DiffSection[],
@@ -63,6 +65,10 @@ export function diffForPrompt(
   let used = 0;
   let truncated = false;
   for (const s of sections) {
+    if (classifyPath(s.path)) {
+      parts.push(`(${s.path}: changed, diff left out because it may hold secrets)`);
+      continue;
+    }
     if (LOCKFILE.test(s.path)) {
       parts.push(`(${s.path}: lockfile changed, diff left out)`);
       continue;

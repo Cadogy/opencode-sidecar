@@ -478,6 +478,7 @@ export class EventNormalizer {
             cost: cost(data.cost),
             agent: step?.agent ?? null,
             ...streamTime(step?.firstToken, step?.streamed),
+            ...(s(data.finish) ? { finish: s(data.finish)! } : {}),
           });
         if (msgId) this.steps.delete(msgId);
         return out(events);

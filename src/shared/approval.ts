@@ -34,12 +34,12 @@ export const MODE_LABELS: Record<ApprovalState, string> = {
 export const MODE_LINES: Record<ApprovalMode | "default", string> = {
   ask: "Asks before every edit, command and web request.",
   balanced: "Reads and edits in the folder run; commands, web requests and outside files ask.",
-  auto: "Nothing asks; destructive commands are blocked (rm -rf, force push).",
+  auto: "Nothing asks; common destructive commands are blocked (rm -rf, force push).",
   default: "No Sidecar rules: the agent's own OpenCode rules decide.",
 };
 
-/** Shell commands Auto blocks (deny rules after its allow rules), Unix and Windows. */
-export const DESTRUCTIVE_COMMANDS: readonly string[] = [
+/** What Auto blocked up to Sidecar 0.2.5: sessions with these rules are still read as Auto. */
+const DESTRUCTIVE_0_2_5: readonly string[] = [
   "rm -rf *",
   "rm -fr *",
   "git push --force*",
@@ -52,6 +52,80 @@ export const DESTRUCTIVE_COMMANDS: readonly string[] = [
   "Remove-Item *-Recurse*",
   "rmdir /s*",
   "rd /s*",
+];
+
+/** Windows' delete commands; PowerShell takes `-Recurse` on each, cmd `/s`. */
+const WINDOWS_DELETES = ["rmdir", "rd", "del", "erase"];
+
+/**
+ * Shell commands Auto blocks (deny rules after its allow rules), Unix and Windows: the
+ * common spellings, since patterns cannot cover every way to write a command. OpenCode
+ * checks each command of a chain by itself.
+ */
+export const DESTRUCTIVE_COMMANDS: readonly string[] = [
+  ...DESTRUCTIVE_0_2_5,
+  // rm with the flags apart, joined with others, after the path, or spelled out.
+  "rm -rf*",
+  "rm -fr*",
+  "rm -?rf *",
+  "rm -?fr *",
+  "rm -r -f *",
+  "rm -f -r *",
+  "rm * -rf",
+  "rm * -rf *",
+  "rm * -fr",
+  "rm * -fr *",
+  "rm *--recursive*--force*",
+  "rm *--force*--recursive*",
+  "rm -r --force *",
+  "rm --force -r *",
+  "rm -f --recursive *",
+  "rm --recursive -f *",
+  "/bin/rm -rf*",
+  "/usr/bin/rm -rf*",
+  "sudo *rm -rf*",
+  "sudo *rm -fr*",
+  "sudo *rm -r -f *",
+  "sudo *rm -f -r *",
+  "sudo *rm *--recursive*",
+  // PowerShell: the aliases of Remove-Item, and -Recurse shortened.
+  "Remove-Item -r *",
+  "Remove-Item * -r",
+  "Remove-Item * -r *",
+  "ri -r *",
+  "ri * -r",
+  "ri * -r *",
+  "rm -r -Force *",
+  "rm * -r -Force*",
+  ...["Remove-Item", "ri", "rm", ...WINDOWS_DELETES].flatMap((c) => [`${c} -rec*`, `${c} * -rec*`]),
+  // cmd: /s in any place, also through cmd /c.
+  ...WINDOWS_DELETES.flatMap((c) => [
+    `${c} /s`,
+    `${c} /s *`,
+    `${c} /s/*`,
+    `${c} /?/s *`,
+    `${c} * /s`,
+    `${c} * /s *`,
+    `${c} * /s/*`,
+    ...["", '"'].flatMap((q) => [`cmd* /c ${q}${c} /s*`, `cmd* /c ${q}${c} * /s *`]),
+  ]),
+  // git: force joined with another flag or as +branch, and options before the subcommand.
+  "git push -?f *",
+  "git push * -?f",
+  "git push * -?f *",
+  "git push * -f?",
+  "git push * -f? *",
+  "git push * +*",
+  "git reset * --hard*",
+  "git -* push --force*",
+  "git -* push * --force*",
+  "git -* push -f*",
+  "git -* push * -f",
+  "git -* push * -f *",
+  "git -* push * +*",
+  "git -* reset --hard*",
+  "git -* reset * --hard*",
+  "git -* clean -*f*",
 ];
 
 const rule = (action: string, effect: RuleEffect, resource = "*"): PermissionRule => ({
@@ -147,7 +221,11 @@ function catchAll(agent: readonly PermissionRule[], action: string): { effect: R
  * the agent's while the agent's exceptions (such as asking before reading `.env` files)
  * are repeated after it so they still apply.
  */
-export function presetRules(mode: ApprovalMode, agent: readonly PermissionRule[] | null): PermissionRule[] {
+export function presetRules(
+  mode: ApprovalMode,
+  agent: readonly PermissionRule[] | null,
+  blocked: readonly string[] = DESTRUCTIVE_COMMANDS,
+): PermissionRule[] {
   const out: PermissionRule[] = [];
   for (const base of BASE[mode]) {
     if (!agent) {
@@ -162,7 +240,7 @@ export function presetRules(mode: ApprovalMode, agent: readonly PermissionRule[]
         out.push({ action: base.action, resource: r.resource, effect: r.effect });
   }
   if (mode === "auto" && (!agent || catchAll(agent, "shell").effect !== "deny"))
-    for (const c of DESTRUCTIVE_COMMANDS) out.push(rule("shell", "deny", c));
+    for (const c of blocked) out.push(rule("shell", "deny", c));
   return out;
 }
 
@@ -174,12 +252,19 @@ export function sameRules(a: readonly PermissionRule[], b: readonly PermissionRu
   return a.length === b.length && a.every((r, i) => sameRule(r, b[i]));
 }
 
+/** Every preset a session can hold: the modes, and Auto with its older, shorter block list. */
+const PRESETS: ReadonlyArray<readonly [ApprovalMode, readonly string[]]> = [
+  ...APPROVAL_MODES.map((m) => [m, DESTRUCTIVE_COMMANDS] as const),
+  ["auto", DESTRUCTIVE_0_2_5],
+];
+
 /**
  * Reads a session's rules back: the mode whose rules they start with (fitted to the
  * agent, or to any other agent the session may have had when a mode was picked), and
  * the rules after them, which are the user's own. No mode: "default" when there are no
  * rules, "custom" otherwise. Two modes can be the same rules for an agent (Ask and
  * Balanced for Plan, which never edits): `prefer` (the mode last picked) breaks the tie.
+ * Auto as an older Sidecar set it counts as Auto; applying the mode again brings it up to date.
  */
 export function classifyRules(
   rules: readonly PermissionRule[],
@@ -188,8 +273,8 @@ export function classifyRules(
 ): { mode: ApprovalState; modeRules: PermissionRule[]; custom: PermissionRule[] } {
   let best: { mode: ApprovalMode; rules: PermissionRule[] } | null = null;
   for (const agent of [...agents, null])
-    for (const mode of APPROVAL_MODES) {
-      const p = presetRules(mode, agent);
+    for (const [mode, blocked] of PRESETS) {
+      const p = presetRules(mode, agent, blocked);
       if (!p.length || p.length > rules.length || !p.every((r, i) => sameRule(r, rules[i]))) continue;
       const longer = !best || p.length > best.rules.length;
       const tie = best && p.length === best.rules.length && mode === prefer && best.mode !== prefer;

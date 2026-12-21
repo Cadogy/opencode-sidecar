@@ -10,7 +10,9 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import type { FileSides } from "../core/patch";
 import {
+  changedEol,
   countDecisions,
+  deleteQuestion,
   fileHunks,
   fromLines,
   eolOf,
@@ -20,6 +22,7 @@ import {
   putSession,
   readStore,
   toLines,
+  undoAllQuestion,
   undoEdit,
   type Decision,
   type FileHunks,
@@ -56,7 +59,15 @@ export const EDITED_SINCE = "You edited this since — compare";
 /** What the review needs from the session (implemented by the chat view's controller). */
 export interface ReviewSource {
   /** The open session's agent changes; null when there is no session or they are unavailable. */
-  session(): { id: string; files: FileChange[]; version: number } | null;
+  session(): {
+    id: string;
+    files: FileChange[];
+    version: number;
+    /** Only part of the session's changes could be read: decisions on the rest are kept. */
+    partial?: boolean;
+  } | null;
+  /** No step of the agent changed this file (the user or a command did, between steps). */
+  outside(file: string): boolean;
   sides(file: string): FileSides | null;
   patch(file: string): string;
   /** Absolute path inside the session's folder, or null (outside it: not reviewed). */
@@ -74,6 +85,8 @@ interface Entry {
   status: FileChange["status"];
   hunks: FileHunks;
   sides: FileSides | null;
+  /** Changed outside the agent's steps: Undo all leaves it alone. */
+  outside: boolean;
   /** Where each hunk sits in the document, as last checked (by hunk id). */
   placements: Map<string, Placement>;
 }
@@ -175,6 +188,7 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
           status: f.status,
           hunks: fileHunks(sides, this.source.patch(f.path)),
           sides,
+          outside: this.source.outside(f.path),
           placements: new Map(),
         };
         this.entries.push(entry);
@@ -184,7 +198,8 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       const present: Record<string, string[]> = {};
       for (const e of this.entries) present[e.file] = ids(e);
       const files = pruneDecisions(this.store[s.id]?.files ?? {}, present);
-      if (JSON.stringify(files) !== JSON.stringify(this.store[s.id]?.files ?? {})) this.saveSession(files);
+      if (!s.partial && JSON.stringify(files) !== JSON.stringify(this.store[s.id]?.files ?? {}))
+        this.saveSession(files);
     }
     void this.refreshAll();
   }
@@ -358,7 +373,13 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
     const lens = (range: vscode.Range, title: string, command: string, args: unknown[], tooltip?: string) =>
       new vscode.CodeLens(range, { title, command, arguments: args, tooltip });
     const out = [
-      lens(top, `Agent changes: ${c.undecided} to review`, REVIEW_COMMANDS.review, [], "Review every file"),
+      lens(
+        top,
+        `${e.outside ? "Changed outside the agent's steps" : "Agent changes"}: ${c.undecided} to review`,
+        REVIEW_COMMANDS.review,
+        [],
+        "Review every file",
+      ),
       lens(
         top,
         "Keep file",
@@ -452,7 +473,7 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       return false;
     }
     const edit = new vscode.WorkspaceEdit();
-    this.addUndo(edit, doc, located);
+    edit.set(doc.uri, [this.undoText(doc, located)]);
     if (!(await vscode.workspace.applyEdit(edit))) return false;
     this.setDecisions([{ file: e.file, id: h.id, decision: "undone" }]);
     this.place(e, doc.getText());
@@ -468,9 +489,9 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
     return i >= 0 && p.kind === "ok" ? { entry: e, hunk: h, at: p } : null;
   }
 
-  private addUndo(edit: vscode.WorkspaceEdit, doc: vscode.TextDocument, l: Located): void {
+  private undoText(doc: vscode.TextDocument, l: Located): vscode.TextEdit {
     const u = undoEdit(doc.getText(), l.at, l.hunk);
-    edit.replace(doc.uri, new vscode.Range(doc.positionAt(u.start), doc.positionAt(u.end)), u.text);
+    return vscode.TextEdit.replace(new vscode.Range(doc.positionAt(u.start), doc.positionAt(u.end)), u.text);
   }
 
   async keepFile(uri?: vscode.Uri): Promise<void> {
@@ -496,10 +517,11 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
     const name = path.basename(e.file);
     if (e.status === "added") {
       const text = await this.currentText(e);
-      const edited = text !== null && e.sides !== null && text !== e.sides.after;
+      const edited =
+        text !== null && e.sides !== null && toLines(text).join("") !== toLines(e.sides.after).join("");
       if (!confirmed) {
         const ok = await vscode.window.showWarningMessage(
-          `Delete ${name}? The agent created it.${edited ? " You changed it since, and those changes go too." : ""}`,
+          deleteQuestion(name, { outside: e.outside, edited }),
           { modal: true },
           "Delete file",
         );
@@ -523,8 +545,8 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
         return { undone: 0, left: open.length };
       }
       const edit = new vscode.WorkspaceEdit();
-      edit.createFile(e.uri, { ignoreIfExists: true });
-      edit.insert(e.uri, new vscode.Position(0, 0), e.sides.before);
+      // Written as it was: text inserted in a new document would take VS Code's line ending.
+      edit.createFile(e.uri, { ignoreIfExists: true, contents: Buffer.from(e.sides.before, "utf8") });
       if (!(await vscode.workspace.applyEdit(edit))) return { undone: 0, left: open.length };
       mark(open);
       return { undone: open.length, left: 0 };
@@ -542,7 +564,10 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       }
       const edit = new vscode.WorkspaceEdit();
       const all = new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length));
-      edit.replace(e.uri, all, fromLines(toLines(e.sides.before), eolOf(doc.getText())));
+      edit.set(e.uri, [
+        vscode.TextEdit.replace(all, fromLines(toLines(e.sides.before), eolOf(doc.getText()))),
+        ...eolEdit(e),
+      ]);
       if (!(await vscode.workspace.applyEdit(edit))) return { undone: 0, left: open.length };
       mark(open);
       return { undone: open.length, left: 0 };
@@ -554,7 +579,9 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       .filter((l): l is Located => !!l);
     if (located.length) {
       const edit = new vscode.WorkspaceEdit();
-      for (const l of located) this.addUndo(edit, doc, l);
+      // With none of the agent's changes kept or left, the line ending it changed goes back too.
+      const all = located.length === open.length && !this.counts(e).kept;
+      edit.set(e.uri, [...located.map((l) => this.undoText(doc, l)), ...(all ? eolEdit(e) : [])]);
       if (!(await vscode.workspace.applyEdit(edit))) return { undone: 0, left: open.length };
       this.setDecisions(located.map((l) => ({ file: e.file, id: l.hunk.id, decision: "undone" as const })));
       this.place(e, doc.getText());
@@ -568,10 +595,10 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
     return { undone: located.length, left };
   }
 
-  private totals(): { undecided: number; files: number } {
+  private totals(entries: readonly Entry[] = this.entries): { undecided: number; files: number } {
     let undecided = 0;
     let files = 0;
-    for (const e of this.entries) {
+    for (const e of entries) {
       const n = this.undecided(e).length;
       undecided += n;
       if (n) files++;
@@ -602,19 +629,21 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
   }
 
   async undoAll(confirmed = false): Promise<void> {
-    const t = this.totals();
+    const own = this.entries.filter((e) => !e.outside);
+    const t = this.totals(own);
+    const outside = this.totals(this.entries.filter((e) => e.outside)).files;
     if (!t.undecided) {
-      void vscode.window.showInformationMessage("No agent changes left to review.");
+      void vscode.window.showInformationMessage(
+        outside
+          ? "The changes left were made outside the agent's steps, by you or a command. Undo them file by file."
+          : "No agent changes left to review.",
+      );
       return;
     }
-    const created = this.entries.filter((e) => e.status === "added" && this.undecided(e).length).length;
+    const created = own.filter((e) => e.status === "added" && this.undecided(e).length).length;
     if (!confirmed) {
       const ok = await vscode.window.showWarningMessage(
-        `Undo all ${t.undecided} agent change${plural(t.undecided)} left in ${t.files} file${plural(t.files)}?` +
-          (created
-            ? ` ${created} file${plural(created)} the agent created ${created === 1 ? "is" : "are"} deleted.`
-            : "") +
-          " Changes you edited since are left as they are.",
+        undoAllQuestion({ changes: t.undecided, files: t.files, created, outside }),
         { modal: true },
         "Undo all",
       );
@@ -622,7 +651,7 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
     }
     let undone = 0;
     let left = 0;
-    for (const e of [...this.entries]) {
+    for (const e of own) {
       const r = await this.undoFile(e.uri, true);
       undone += r.undone;
       left += r.left;
@@ -711,7 +740,13 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       return {
         label: `$(${e.status === "added" ? "diff-added" : e.status === "deleted" ? "diff-removed" : "diff-modified"}) ${e.file.slice(slash + 1)}`,
         description: slash > 0 ? e.file.slice(0, slash) : undefined,
-        detail: countsText(this.counts(e), e.status),
+        detail: [
+          countsText(this.counts(e), e.status),
+          e.hunks.kind === "file" && e.hunks.reason === "line-endings" ? "only line endings changed" : "",
+          e.outside ? "changed outside the agent's steps" : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
         buttons: [diffButton],
         run: () => this.openFile(e.file),
         file: e.file,
@@ -730,7 +765,7 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
             },
             {
               label: "$(discard) Undo all",
-              detail: "Changes you edited since are left as they are",
+              detail: "Only the agent's files; changes you edited since are left as they are",
               run: () => this.undoAll(),
             },
           ]
@@ -822,6 +857,7 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
           file: e.hunks,
           kept,
           // A new file is stored with LF when Git converts line endings, else as written.
+          newFileBom: e.sides?.after.startsWith("\uFEFF"),
           newFileEol: autocrlf === "true" || autocrlf === "input" ? "\n" : eolOf(e.sides?.after ?? ""),
         });
         if (r.patch) group.patches.push(r.patch);
@@ -885,6 +921,13 @@ export class AgentReview implements vscode.Disposable, vscode.CodeLensProvider {
       },
     };
   }
+}
+
+/** Puts back the line ending the agent changed, if it did. */
+function eolEdit(e: Entry): vscode.TextEdit[] {
+  const eol = changedEol(e.sides);
+  if (!eol) return [];
+  return [vscode.TextEdit.setEndOfLine(eol === "\n" ? vscode.EndOfLine.LF : vscode.EndOfLine.CRLF)];
 }
 
 function ids(e: Entry): string[] {

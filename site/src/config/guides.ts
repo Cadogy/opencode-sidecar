@@ -255,7 +255,7 @@ codium --install-extension cadogy.opencode-sidecar`,
         items: [
           "**Ask** asks before every edit, command and web request.",
           "**Balanced** lets reads, searches and edits in the folder run, and asks for commands, web requests and files outside the folder.",
-          "**Auto** lets everything run and blocks destructive commands such as `rm -rf`, `git push --force`, `git reset --hard`, `Remove-Item -Recurse` and `rmdir /s`. Switching to it asks once first.",
+          "**Auto** lets everything run and blocks common destructive commands such as `rm -rf`, `git push --force`, `git reset --hard`, `Remove-Item -Recurse` and `rmdir /s`. Switching to it asks once first.",
         ],
       },
       {

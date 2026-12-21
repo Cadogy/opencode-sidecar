@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { utf8Text } from "../core/agentFile";
 import { globalConfigDir, isInside } from "../core/agents";
 import { appendBullet, instructionView, rememberLine, startAgentsFile } from "../core/instructions";
 import type { SessionController } from "../core/sessionController";
@@ -28,6 +29,14 @@ const GLOBAL_TEMPLATE = [
 /** The choices for a new AGENTS.md beside a CLAUDE.md. */
 const COPY = "Create AGENTS.md and copy CLAUDE.md into it";
 const CREATE = "Create AGENTS.md";
+
+/** A file's text; throws when it cannot be read or is not UTF-8 (writing it back would damage it). */
+async function readText(file: string): Promise<string> {
+  const text = utf8Text(await fs.promises.readFile(file));
+  if (text === null)
+    throw new Error(`${path.basename(file)} is not UTF-8 text. Save it as UTF-8 in the editor first.`);
+  return text;
+}
 
 const isFile = (f: string) => {
   try {
@@ -117,7 +126,7 @@ export class InstructionsHost {
     if (pick === CREATE) return null;
     if (pick !== COPY) return undefined;
     try {
-      return await fs.promises.readFile(view.claudeFile, "utf8");
+      return await readText(view.claudeFile);
     } catch (e) {
       void vscode.window.showWarningMessage(
         `Could not read CLAUDE.md: ${e instanceof Error ? e.message : String(e)}`,
@@ -205,8 +214,20 @@ export class InstructionsHost {
     const typed = await this.ask(`Remember in ${view.projectLabel}`, rememberLine(text).slice(0, 500));
     const line = typed === undefined ? "" : rememberLine(typed);
     if (!line) return false;
-    const read = () => fs.promises.readFile(file, "utf8").catch(() => null);
-    const before = await read();
+    const read = () =>
+      readText(file).catch((e: unknown) => {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw e;
+      });
+    let before: string | null;
+    try {
+      before = await read();
+    } catch (e) {
+      void vscode.window.showWarningMessage(
+        `Could not add to ${view.projectLabel}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return false;
+    }
     const after = appendBullet(before ?? startAgentsFile(claude), line);
     const name = path.basename(file);
     const docs = this.deps.toolText;

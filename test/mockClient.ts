@@ -539,6 +539,11 @@ export class MockClient implements OpenCodeClient {
     if (this.diffError) throw this.diffError;
     return this.diff;
   }
+  async edgeUserMessage(id: string, edge: "first" | "last") {
+    this.record("edgeUserMessage", id, edge);
+    const users = this.messages.filter((m) => (m as { type?: string } | null)?.type === "user");
+    return (users.at(edge === "first" ? 0 : -1) as { id: string } | undefined)?.id ?? null;
+  }
   forms: FormRequest[] = [];
   inbox: PendingInboxItem[] = [];
   formReplyError: Error | null = null;

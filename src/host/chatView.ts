@@ -32,6 +32,8 @@ import {
   HttpOpenCodeClient,
   OpenCodeHttpError,
   opencodeDirectory,
+  REDISCOVER_AFTER,
+  type Endpoint,
   type EventSubscription,
 } from "../opencode/client";
 import {
@@ -42,6 +44,7 @@ import {
   serverOrigin,
   serviceFilePath,
   startService,
+  type DiscoveryOutcome,
 } from "../opencode/service";
 import type {
   AccountStatus,
@@ -61,7 +64,14 @@ import {
   type ViewState,
   type WebviewMessage,
 } from "../shared/protocol";
-import { CONFIG_SECTION, readConfig, readNotificationSettings } from "./config";
+import {
+  CONFIG_SECTION,
+  readConfig,
+  readNotificationSettings,
+  searchExclude,
+  settingTarget,
+  type SidebarConfig,
+} from "./config";
 import { openAgentDiffs, openAgentFileDiff, openAllDiffs, openFileDiff, type AgentSideSource } from "./diff";
 import { getGitApi, type GitAPI, type GitRepository } from "./gitApi";
 import type { Logger } from "./log";
@@ -80,6 +90,8 @@ const HINT_KEY = "opencodeSidecar.placementHintDismissed";
 /** Bookmarked answers, per workspace (OpenCode has no bookmark store). */
 const BOOKMARKS_KEY = "opencodeSidecar.bookmarks";
 const MAX_BOOKMARKS = 200;
+/** Files the Attach file picker lists at most. */
+const MAX_PICK_FILES = 20_000;
 /** Starred models (`provider/model`), across workspaces. */
 const FAVORITE_MODELS_KEY = "opencodeSidecar.favoriteModels";
 const MAX_FAVORITE_MODELS = 100;
@@ -177,9 +189,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         session: () => {
           const c = this.controller;
           return c?.current && c.agentChanges.status === "ok"
-            ? { id: c.current.id, files: c.agentChanges.files, version: c.changesVersion }
+            ? {
+                id: c.current.id,
+                files: c.agentChanges.files,
+                version: c.changesVersion,
+                partial: c.changesPartial,
+              }
             : null;
         },
+        outside: (file) => this.controller?.outsideChanges.has(file) ?? false,
         sides: (file) => this.controller?.agentFileSides(file) ?? null,
         patch: (file) => this.controller?.agentPatch(file)?.patch ?? "",
         resolve: (file) => this.workspace.resolveInActive(file),
@@ -505,6 +523,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.postState();
   }
 
+  private isConnected(): boolean {
+    return this.connection.kind === "connected";
+  }
+
   private reconnectGeneration = 0;
 
   /** Drops the current connection and connects again with the current settings. */
@@ -533,10 +555,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.connecting;
   }
 
-  private async doConnect(): Promise<void> {
-    const cfg = readConfig();
-    this.setConnection({ kind: "connecting" });
-    const outcome = await discoverServer(
+  /** Looks for the server the settings name, or OpenCode's registered service. */
+  private async discover(cfg: SidebarConfig): Promise<DiscoveryOutcome> {
+    return discoverServer(
       {
         serverUrl: cfg.serverUrl,
         allowRemote: cfg.allowRemoteServer,
@@ -548,35 +569,66 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         env: process.env,
       },
     );
-    if (!outcome.ok) {
-      this.log.warn(`OpenCode server not available: ${outcome.detail}`);
-      if (outcome.reason === "invalid-setting" || outcome.reason === "unauthorized") {
-        this.setConnection({
-          kind: "error",
-          message: outcome.detail,
-          ...(outcome.reason === "unauthorized" && cfg.serverUrl.trim() ? { auth: true } : {}),
-        });
-        return;
-      }
-      const cli = this.findCli();
-      if (!cli.found) {
-        this.setConnection({ kind: "cli-not-found", searched: cli.searched });
-        return;
-      }
-      const canStart = cfg.serverUrl.trim() === "";
+  }
+
+  /** Says why no server was found, on the setup card; starts OpenCode when set to (once per window). */
+  private async notFound(outcome: DiscoveryOutcome & { ok: false }, cfg: SidebarConfig): Promise<void> {
+    this.log.warn(`OpenCode server not available: ${outcome.detail}`);
+    if (outcome.reason === "invalid-setting" || outcome.reason === "unauthorized") {
       this.setConnection({
-        kind: "not-running",
-        canStart,
-        detail: canStart
-          ? "OpenCode is installed but its background service is not running."
-          : outcome.detail,
+        kind: "error",
+        message: outcome.detail,
+        ...(outcome.reason === "unauthorized" && cfg.serverUrl.trim() ? { auth: true } : {}),
       });
-      if (canStart && cfg.autoStart && !this.autoStartTried) {
-        this.autoStartTried = true;
-        await this.startOpenCode();
-      }
       return;
     }
+    const cli = this.findCli();
+    if (!cli.found) {
+      this.setConnection({ kind: "cli-not-found", searched: cli.searched });
+      return;
+    }
+    const canStart = cfg.serverUrl.trim() === "";
+    this.setConnection({
+      kind: "not-running",
+      canStart,
+      detail: canStart ? "OpenCode is installed but its background service is not running." : outcome.detail,
+    });
+    if (canStart && cfg.autoStart && !this.autoStartTried) {
+      this.autoStartTried = true;
+      await this.startOpenCode();
+    }
+  }
+
+  private rediscovering = false;
+
+  /**
+   * The event stream keeps failing to reconnect: the server may have stopped, or be
+   * registered elsewhere now. The open conversation stays, and so does the stream's own
+   * retry, which picks the same server up again; only another address or password starts over.
+   */
+  private async rediscover(controller: SessionController, endpoint: Endpoint): Promise<void> {
+    if (this.rediscovering || this.starting || this.connecting) return;
+    this.rediscovering = true;
+    try {
+      const cfg = readConfig();
+      const outcome = await this.discover(cfg);
+      if (this.controller !== controller || this.connection.kind === "connected") return;
+      if (!outcome.ok) await this.notFound(outcome, cfg);
+      else if (
+        outcome.endpoint.url !== endpoint.url ||
+        outcome.endpoint.authorization !== endpoint.authorization
+      )
+        await this.reconnect();
+    } finally {
+      this.rediscovering = false;
+    }
+  }
+
+  private async doConnect(): Promise<void> {
+    const cfg = readConfig();
+    this.setConnection({ kind: "connecting" });
+    const outcome = await this.discover(cfg);
+    if (!outcome.ok) return this.notFound(outcome, cfg);
 
     this.log.info(`Connected to OpenCode ${outcome.version} at ${outcome.endpoint.url} (${outcome.source})`);
     const client = new HttpOpenCodeClient(outcome.endpoint);
@@ -625,10 +677,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.streamWasOpen = true;
         this.setConnection({ kind: "connected", version: outcome.version, url: outcome.endpoint.url });
       },
-      onClose: (error) => {
+      onClose: (error, failures) => {
         if (this.controller !== controller) return;
         this.log.warn(`Event stream closed: ${error ?? "unknown"}; reconnecting`);
-        this.setConnection({ kind: "connecting" });
+        // A card that says why it is not running stays while the stream keeps trying.
+        if (this.connection.kind === "connected") this.setConnection({ kind: "connecting" });
+        if (failures >= REDISCOVER_AFTER) void this.rediscover(controller, outcome.endpoint);
       },
     });
     this.setConnection({ kind: "connected", version: outcome.version, url: outcome.endpoint.url });
@@ -674,6 +728,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         });
         return;
       }
+      // Started again after it had stopped: connect afresh unless the old stream already has.
+      if (this.controller && !this.isConnected()) this.teardown();
       for (let i = 0; i < 20 && !this.controller; i++) {
         await this.connect();
         if (this.controller) break;
@@ -1201,19 +1257,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private async pickFile(): Promise<void> {
     const root = this.workspace.current.active?.path;
     if (!root) return;
-    const picked = await vscode.window.showQuickPick(
+    type Item = vscode.QuickPickItem & { file?: string };
+    const picked = await vscode.window.showQuickPick<Item>(
       (async () => {
-        // Only runs on explicit user action; honours files.exclude and is capped.
+        // Only runs on explicit user action; honours the user's excludes and is capped.
         const uris = await vscode.workspace.findFiles(
           new vscode.RelativePattern(root, "**/*"),
-          undefined,
-          5000,
+          searchExclude(),
+          MAX_PICK_FILES,
         );
-        return uris
+        const files: Item[] = uris
           .map((u) => this.relativeToActive(u.fsPath))
           .filter((r): r is string => !!r)
           .sort()
-          .map((r) => ({ label: path.posix.basename(r), description: r }));
+          .map((r) => ({ label: path.posix.basename(r), description: r, file: r }));
+        if (uris.length >= MAX_PICK_FILES)
+          files.unshift({
+            label: `$(info) Only ${MAX_PICK_FILES.toLocaleString("en-US")} files are listed`,
+            description: "Type @ in the message box to search them all",
+            alwaysShow: true,
+          });
+        return files;
       })(),
       {
         title: "Attach file to OpenCode context",
@@ -1221,10 +1285,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         matchOnDescription: true,
       },
     );
-    if (!picked?.description) return;
-    const absPath = path.join(root, picked.description);
-    if (!(await this.confirmSensitive(picked.description))) return;
-    this.addAttachment({ kind: "file", id: crypto.randomUUID(), relPath: picked.description, absPath });
+    if (!picked?.file) return;
+    const absPath = path.join(root, picked.file);
+    if (!(await this.confirmSensitive(picked.file))) return;
+    this.addAttachment({ kind: "file", id: crypto.randomUUID(), relPath: picked.file, absPath });
   }
 
   // ---------------------------------------------------------- messages
@@ -1273,20 +1337,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         return;
       case "send": {
-        if (!c) return;
-        const mentions = await this.resolveMentions(msg.mentions ?? []);
-        if (!mentions) {
+        // The message box was cleared as it was sent: whatever is not sent goes back.
+        const mentions = c && (await this.resolveMentions(msg.mentions ?? []));
+        if (!c || !mentions) {
           this.post({ type: "restoreInput", text: msg.text });
           return;
         }
         // The editor context goes only if its chip is still there now.
         const auto = this.autoContext();
-        const attachments = auto ? [...this.attachments, auto] : this.attachments;
+        const attachments = auto ? [...this.attachments, auto] : [...this.attachments];
         const sent = await c.send(msg.text, attachments, msg.delivery, mentions, msg.pastes ?? []);
         if (sent) {
-          this.attachments = [];
+          // One attached while the message was on its way stays for the next.
+          this.attachments = this.attachments.filter((a) => !attachments.includes(a));
           this.postState();
-        } else this.post({ type: "state", state: this.viewState() });
+        } else {
+          this.post({ type: "state", state: this.viewState() });
+          this.post({ type: "restoreInput", text: msg.text });
+        }
         return;
       }
       case "askAside":
@@ -1419,7 +1487,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case "setPref":
         await vscode.workspace
           .getConfiguration(CONFIG_SECTION)
-          .update(msg.key, msg.value, vscode.ConfigurationTarget.Global);
+          .update(msg.key, msg.value, settingTarget(msg.key));
         return;
       case "refreshCommands":
         return c?.refreshCommands();
@@ -1439,12 +1507,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         return this.rewind(msg.messageID, msg.files);
       case "renameSession":
         return c?.renameSession(msg.title);
-      case "runCommand":
-        return c?.runCommand(msg.name, msg.text, msg.delivery);
+      case "runCommand": {
+        if (!(await c?.runCommand(msg.name, msg.text, msg.delivery)))
+          this.post({ type: "restoreInput", text: `/${msg.name}${msg.text ? ` ${msg.text}` : ""}` });
+        return;
+      }
       case "compact":
         return c?.compact();
       case "shellCommand":
-        return c?.runShell(msg.command);
+        if (!(await c?.runShell(msg.command))) this.post({ type: "restoreInput", text: `!${msg.command}` });
+        return;
       case "toggleBookmark":
         return this.toggleBookmark(msg.itemId);
       case "openBookmark":

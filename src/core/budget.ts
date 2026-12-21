@@ -42,6 +42,15 @@ export class BudgetTracker {
   private carry = false;
   private warned = false;
   private exceeded = false;
+  /** What the open session's subagents cost in all, now and when the task started. */
+  private subagents = 0;
+  private subagentsBase = 0;
+  /** The agent is writing a step. */
+  private stepOpen = false;
+  /** The last step ended the run: no step follows that a limit could stop. */
+  private final = false;
+  /** The run is over but its subagents still work; their report starts the task's next run. */
+  private waiting = false;
   active = false;
 
   constructor(private settings: () => BudgetSettings) {}
@@ -58,8 +67,14 @@ export class BudgetTracker {
   }
 
   /** Called when an execution starts. `sessionCost` is the session's cost so far, if known. */
-  startTask(sessionCost: number | null): void {
+  startTask(sessionCost: number | null, subagentCost = 0): void {
+    const woken = this.waiting && this.active;
     this.active = true;
+    this.waiting = false;
+    this.stepOpen = false;
+    this.final = false;
+    // A subagent's report woke the agent: still the same task, and still stopped if it was.
+    if (woken && !this.carry) return;
     if (this.carry) {
       // "Continue once" / "Increase budget": keep counting the same task.
       this.carry = false;
@@ -68,6 +83,7 @@ export class BudgetTracker {
     }
     this.costBase = sessionCost;
     this.cost = sessionCost;
+    this.subagents = this.subagentsBase = subagentCost;
     this.steps = 0;
     this.allowance = 1;
     this.warned = false;
@@ -76,13 +92,23 @@ export class BudgetTracker {
 
   endTask(): void {
     this.active = false;
+    this.waiting = false;
+  }
+
+  /** The run ended while its subagents still work: their cost keeps counting toward the task. */
+  waitForSubagents(): void {
+    if (this.active) this.waiting = true;
   }
 
   /** Forgets everything (new or switched session). */
   reset(): void {
     this.active = false;
+    this.waiting = false;
+    this.stepOpen = false;
+    this.final = false;
     this.costBase = null;
     this.cost = null;
+    this.subagents = this.subagentsBase = 0;
     this.steps = 0;
     this.allowance = 1;
     this.carry = false;
@@ -90,30 +116,73 @@ export class BudgetTracker {
     this.exceeded = false;
   }
 
-  recordStep(): BudgetSignal {
+  /** A step starts: a limit the last step reached counts now, even if that one looked final. */
+  stepStarted(): BudgetSignal {
+    this.final = false;
+    const signal = this.evaluate();
+    this.stepOpen = true;
+    return signal;
+  }
+
+  /** `final`: the step ended the run, so there is nothing left to warn about or stop. */
+  recordStep(final = false): BudgetSignal {
     if (!this.active) return { kind: "none" };
     this.steps++;
+    this.stepOpen = false;
+    this.final = final;
     return this.evaluate();
+  }
+
+  /** Steps that ended while the event stream was down. */
+  addMissedSteps(n: number): void {
+    if (this.active) this.steps += n;
   }
 
   /** Session cost reported by OpenCode (cumulative, USD). */
   recordCost(sessionCost: number): BudgetSignal {
     if (this.costBase === null) this.costBase = this.cost ?? 0;
     this.cost = sessionCost;
-    return this.active ? this.evaluate() : { kind: "none" };
+    return this.evaluate();
   }
 
-  taskCost(): number | null {
+  /**
+   * What the open session's subagents cost in all: OpenCode's session cost leaves it out.
+   * It counts at once, also after the agent's own last step, since they are still working.
+   */
+  recordSubagentCost(total: number): BudgetSignal {
+    this.subagents = total;
+    return this.evaluate(true);
+  }
+
+  /** The open session's own cost since the task started. */
+  private ownCost(): number | null {
     if (this.cost === null || this.costBase === null) return null;
     return Math.max(0, this.cost - this.costBase);
   }
 
-  /** Grants one more budget-sized allowance for the current task (explicit user override). */
-  continueOnce(): void {
+  /** The task's cost, its subagents' included. */
+  taskCost(): number | null {
+    const own = this.ownCost();
+    const subagents = Math.max(0, this.subagents - this.subagentsBase);
+    return own === null && subagents === 0 ? null : (own ?? 0) + subagents;
+  }
+
+  /**
+   * Grants one more budget-sized allowance for the current task (explicit user override).
+   * Returns how to take it back when the task could not be continued.
+   */
+  continueOnce(): () => void {
+    const undo = this.undo();
     this.allowance += 1;
     this.carry = true;
     this.exceeded = false;
     this.warned = false;
+    return undo;
+  }
+
+  private undo(): () => void {
+    const { level, allowance, carry, exceeded, warned } = this;
+    return () => void Object.assign(this, { level, allowance, carry, exceeded, warned });
   }
 
   /** The task goes on in a new run (OpenCode ended this one at its step cap): keep counting. */
@@ -122,11 +191,13 @@ export class BudgetTracker {
   }
 
   /** The user raised the budget level; the current task continues under the new limits. */
-  increaseTo(level: BudgetLevel): void {
+  increaseTo(level: BudgetLevel): () => void {
+    const undo = this.undo();
     this.level = level;
     this.carry = true;
     this.exceeded = false;
     this.warned = false;
+    return undo;
   }
 
   private fraction(): { value: number; metric: "cost" | "steps" } | null {
@@ -144,18 +215,25 @@ export class BudgetTracker {
   }
 
   /**
-   * The task's cost after one more step at its average step cost, as a share of the cost
-   * limit; null without a cost limit, a reported cost or a finished step.
+   * The task's cost after one more step at the agent's average step cost, as a share of the
+   * cost limit; null without a cost limit, a reported cost or a finished step.
    */
   private projectedCost(): number | null {
     const l = this.limits();
     const cost = this.taskCost();
     if (l.maxCost === null || l.maxCost <= 0 || cost === null || cost <= 0 || this.steps === 0) return null;
-    return (cost + cost / this.steps) / (l.maxCost * this.allowance);
+    return (cost + (this.ownCost() ?? 0) / this.steps) / (l.maxCost * this.allowance);
   }
 
-  evaluate(): BudgetSignal {
-    if (this.level === "off" || this.exceeded) return { kind: "none" };
+  /** True when the task may not take another step, whether or not that was signalled. */
+  limitReached(): boolean {
+    return this.exceeded || (this.fraction()?.value ?? 0) >= 1 || (this.projectedCost() ?? 0) > 1;
+  }
+
+  /** `afterFinal`: judge the task although the agent's last step ended its run. */
+  evaluate(afterFinal = false): BudgetSignal {
+    if (this.level === "off" || this.exceeded || !this.active) return { kind: "none" };
+    if (this.final && !afterFinal) return { kind: "none" };
     const f = this.fraction();
     if (!f) return { kind: "none" };
     if (f.value >= 1) {
@@ -163,7 +241,7 @@ export class BudgetTracker {
       return { kind: "exceeded", metric: f.metric };
     }
     // Stop at the step boundary rather than let the next step go over the limit.
-    const projected = this.projectedCost();
+    const projected = this.stepOpen || this.final ? null : this.projectedCost();
     if (projected !== null && projected > 1) {
       this.exceeded = true;
       return { kind: "exceeded", metric: "cost", projected: true };

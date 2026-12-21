@@ -63,6 +63,23 @@ export function readNotificationSettings(): {
   };
 }
 
+/** Where a setting is changed so that it takes effect: the workspace, when that sets its own value. */
+export function settingTarget(key: string): vscode.ConfigurationTarget {
+  const own = vscode.workspace.getConfiguration(CONFIG_SECTION).inspect(key)?.workspaceValue;
+  return own === undefined ? vscode.ConfigurationTarget.Global : vscode.ConfigurationTarget.Workspace;
+}
+
+/** What a file search leaves out: dependencies, Git's folder, and the user's own excludes. */
+export function searchExclude(): string {
+  const globs = new Set(["**/node_modules/**", "**/.git/**"]);
+  for (const section of ["files", "search"]) {
+    const own = vscode.workspace.getConfiguration(section).get<Record<string, unknown>>("exclude", {});
+    // A `{ "when": … }` exclude depends on sibling files, which a glob cannot say.
+    for (const [glob, on] of Object.entries(own ?? {})) if (on === true) globs.add(glob);
+  }
+  return `{${[...globs].join(",")}}`;
+}
+
 export function readConfig(): SidebarConfig {
   const c = vscode.workspace.getConfiguration(CONFIG_SECTION);
   const level = c.get<string>("budget.default", "medium");

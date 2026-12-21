@@ -51,6 +51,19 @@ export function toAgentName(raw: string): string {
   return s;
 }
 
+/**
+ * A file's text (its BOM kept), or null when it is not UTF-8: written back as UTF-8 it
+ * would be damaged. PowerShell 5.1's `>` writes UTF-16, older editors ANSI.
+ */
+export function utf8Text(bytes: Uint8Array): string | null {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return text.includes("\0") ? null : text;
+  } catch {
+    return null;
+  }
+}
+
 // -------------------------------------------------------------- the file
 
 export interface AgentFile {
@@ -342,7 +355,8 @@ function render(f: Pick<AgentFile, "bom" | "eol" | "head" | "body">): string {
 
 /**
  * Replaces a top-level key's lines (its value's lines too) with `lines`, removes it
- * (`null`) or adds it at the end. Comments and blank lines around it stay where they are.
+ * (`null`) or adds it at the end. Comments and blank lines around it stay where they are;
+ * unindented comments between its value's lines go after it.
  */
 export function setEntry(head: readonly string[], key: string, lines: string[] | null): string[] {
   const out = [...head];
@@ -355,9 +369,17 @@ export function setEntry(head: readonly string[], key: string, lines: string[] |
     return out;
   }
   let end = start + 1;
-  while (end < out.length && (out[end] === "" || /^\s/.test(out[end]) || /^-(\s|$)/.test(out[end]))) end++;
+  const own = (l: string | undefined) => l !== undefined && (/^\s+\S/.test(l) || /^-(\s|$)/.test(l));
+  const comments: string[] = [];
+  for (; end < out.length; end++) {
+    if (out[end].trim() === "" || own(out[end])) continue;
+    // An unindented comment is inside the value when the value goes on after it.
+    const next = out.slice(end).find((l) => l.trim() !== "" && !l.startsWith("#"));
+    if (!out[end].startsWith("#") || !own(next)) break;
+    comments.push(out[end]);
+  }
   // Blank lines at the end of the range belong between entries, not to this one.
   while (end > start + 1 && out[end - 1].trim() === "") end--;
-  out.splice(start, end - start, ...(lines ?? []));
+  out.splice(start, end - start, ...(lines ?? []), ...comments);
   return out;
 }

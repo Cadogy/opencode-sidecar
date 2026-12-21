@@ -332,6 +332,523 @@ describe(
       );
     });
 
+    // Small fixes to the message box, menus, panels and header; each names what went wrong.
+    const focused = () =>
+      page.evaluate(
+        () => document.activeElement?.getAttribute("data-testid") ?? document.activeElement?.tagName ?? "",
+      );
+    const box = () => page.$eval("textarea", (e) => (e as HTMLTextAreaElement).value);
+    const fieldValue = (id: string) =>
+      page.$eval(`[data-testid="${id}"]`, (e) => (e as HTMLInputElement).value);
+    const userItem = (id: string, value: string): TranscriptItem => ({
+      kind: "user",
+      id: `user:${id}`,
+      text: value,
+      attachments: [],
+      time: Date.now(),
+    });
+    const push = (over: Partial<ViewState> = {}) => host({ type: "state", state: baseState(over) });
+    /** Answers the newest `@` search, once it was sent for `query`. */
+    const answerMention = async (query: string, values: string[]) => {
+      await page.waitForFunction(
+        (q) =>
+          (window as unknown as { __sent: Sent[] }).__sent.filter((m) => m.type === "findMentions").at(-1)
+            ?.query === q,
+        {},
+        query,
+      );
+      await host({
+        type: "mentionResults",
+        requestId: String((await lastSent("findMentions"))!.requestId),
+        items: values.map((v) => ({ kind: "file" as const, value: v, label: v })),
+      });
+    };
+    /** Pastes or drops files (and text) on the message box; true when the page handled it. */
+    const transfer = (kind: "paste" | "drop", files: [string, string][], data: Record<string, string> = {}) =>
+      page.evaluate(
+        async (kind, files, data) => {
+          const c = document.createElement("canvas");
+          c.width = c.height = 4;
+          const png: Blob = await new Promise((r) => c.toBlob((b) => r(b!), "image/png"));
+          const dt = new DataTransfer();
+          for (const [type, value] of Object.entries(data)) dt.setData(type, value);
+          for (const [name, type] of files) dt.items.add(new File([png], name, { type }));
+          const o = { bubbles: true, cancelable: true };
+          const ev =
+            kind === "paste"
+              ? new ClipboardEvent("paste", { ...o, clipboardData: dt })
+              : new DragEvent("drop", { ...o, dataTransfer: dt });
+          document.querySelector("textarea")!.dispatchEvent(ev);
+          await new Promise((r) => setTimeout(r, 100));
+          return ev.defaultPrevented;
+        },
+        kind,
+        files,
+        data,
+      );
+    /** A key pressed while an input method composes. */
+    const composingKey = (sel: string, key: string) =>
+      page.$eval(
+        sel,
+        (e, key) =>
+          void e.dispatchEvent(
+            new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true }),
+          ),
+        key,
+      );
+
+    it("a click elsewhere saves the new session title and keeps the focus it went for", async () => {
+      await page.click('[data-testid="session-title"]');
+      await page.keyboard.type("Token refresh");
+      await page.click("textarea");
+      assert.deepEqual(await lastSent("renameSession"), { type: "renameSession", title: "Token refresh" });
+      await page.keyboard.type("hello");
+      assert.equal(await box(), "hello");
+      // A click on a header button ends the rename and still does what the button says.
+      await page.click('[data-testid="session-title"]');
+      await page.click('[data-testid="history-button"]');
+      assert.equal(await focused(), "history-search");
+    });
+
+    it("a rename is dropped when another session was opened meanwhile", async () => {
+      await page.click('[data-testid="session-title"]');
+      await page.keyboard.type("For the first one");
+      await push({ currentSession: { id: "ses_2", title: "Other" } } as Partial<ViewState>);
+      await page.click("textarea");
+      assert.equal(await lastSent("renameSession"), undefined);
+      assert.equal((await text('[data-testid="session-title"]')).trim(), "Other");
+    });
+
+    it("Escape closes History or Bookmarks opened by a command, not the running task", async () => {
+      await push({ busy: true });
+      const hidden = (id: string) => page.$eval(`[data-testid="${id}"]`, (e) => (e as HTMLElement).hidden);
+      await page.type("textarea", "/sessions");
+      await page.keyboard.press("Enter");
+      assert.equal(await focused(), "history-search");
+      await page.keyboard.press("Escape");
+      assert.equal(await hidden("history"), true);
+      for (const [name, id] of [
+        ["session history", "history"],
+        ["bookmarks", "bookmarks"],
+      ]) {
+        await page.click('[data-testid="commands-button"]');
+        await page.keyboard.type(name);
+        await page.keyboard.press("Enter");
+        assert.equal(await hidden(id), false);
+        // Also with the caret back in the message box.
+        if (id === "history") await page.focus("textarea");
+        await page.keyboard.press("Escape");
+        assert.equal(await hidden(id), true, id);
+      }
+      assert.equal(await lastSent("stop"), undefined);
+    });
+
+    it("Enter on an empty search picks nothing that is not in use already", async () => {
+      await page.click('[data-testid="commands-button"]');
+      await clearSent();
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await sent(), []);
+      assert.ok(await page.$('[data-testid="menu"]'), "the menu stays");
+      await page.keyboard.press("Escape");
+      await push({ selectedModel: "gone/model", favoriteModels: ["opencode/gpt-6-luna"] });
+      await page.click('[data-testid="model-pill"]');
+      await page.keyboard.press("Enter");
+      assert.equal(await lastSent("selectModel"), undefined);
+      await page.keyboard.press("Escape");
+      await host({ type: "showProviders" });
+      await host({ type: "providers", view: PROVIDERS });
+      await page.keyboard.press("Enter");
+      assert.equal(await lastSent("providerConnect"), undefined);
+    });
+
+    it("Enter on a slider found in the / menu goes to it, for the arrow keys", async () => {
+      await page.click('[data-testid="commands-button"]');
+      await page.keyboard.type("budget");
+      await page.keyboard.press("Enter");
+      assert.equal(await focused(), "budget-slider");
+      await page.keyboard.press("ArrowRight");
+      assert.equal((await lastSent("selectBudget"))?.level, "large");
+    });
+
+    const rule = (resource: string, effect: "allow" | "deny" = "allow") => ({
+      action: "shell",
+      resource,
+      effect,
+    });
+    const withRules = (rules: ReturnType<typeof rule>[], busy = false) =>
+      push({ approval: { ...baseState().approval, rules, busy } });
+    const openRules = async () => {
+      await page.click('[data-testid="approval-badge"]');
+      await page.click('[data-testid="approval-rules"]');
+    };
+
+    it("saves an edited rule in its own place after another one was removed", async () => {
+      await withRules([rule("one"), rule("two"), rule("three", "deny")]);
+      await openRules();
+      await (await page.$$('[data-testid="rule-edit"]'))[1].click();
+      await (await page.$$('[data-testid="rule-delete"]'))[0].click();
+      await withRules([rule("two"), rule("three", "deny")]);
+      await page.focus('[data-testid="rule-pattern"]');
+      await page.keyboard.press("End");
+      await page.keyboard.type("X");
+      await page.keyboard.press("Enter");
+      assert.deepEqual((await lastSent("setSessionRules"))?.rules, [rule("twoX"), rule("three", "deny")]);
+    });
+
+    it("does not send a second rule over one still being saved", async () => {
+      await withRules([]);
+      await openRules();
+      await page.keyboard.type("aaa");
+      await page.keyboard.press("Enter");
+      await withRules([], true);
+      await page.keyboard.type("bbb");
+      await page.keyboard.press("Enter");
+      assert.deepEqual((await lastSent("setSessionRules"))?.rules, [rule("aaa")]);
+      assert.match(await text('[data-testid="rule-error"]'), /still being saved/);
+      await withRules([rule("aaa")]);
+      assert.equal(await text('[data-testid="rule-error"]'), "");
+      await page.keyboard.press("Enter");
+      assert.deepEqual((await lastSent("setSessionRules"))?.rules, [rule("aaa"), rule("bbb")]);
+    });
+
+    it("keeps the caret in an always-allowed rule being edited, and says what it lacks", async () => {
+      await openRules();
+      await host({
+        type: "savedPermissions",
+        items: [{ id: "1", action: "shell", resource: "npm test *", created: 0 }],
+      });
+      await page.click('[data-testid="saved-edit"]');
+      await page.keyboard.press("Home");
+      await page.keyboard.type("ab");
+      await push({ busy: true, steps: 15 });
+      await page.keyboard.type("cd");
+      assert.equal(await fieldValue("saved-pattern"), "abcdnpm test *");
+      await page.click('[data-testid="saved-pattern"]', { count: 3 });
+      await page.keyboard.press("Backspace");
+      await page.click('[data-testid="saved-save"]');
+      assert.match(await text('[data-testid="saved-error"]'), /Type a pattern/);
+      assert.equal(await lastSent("updateSavedPermission"), undefined);
+    });
+
+    it("↑ passes through prompts that end in a mention or are a command, and sends their mentions", async () => {
+      await page.click("textarea");
+      await page.keyboard.type("look at @a");
+      await answerMention("a", ["src/a.ts"]);
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Enter");
+      const first = await lastSent("send");
+      assert.equal((first?.mentions as unknown[]).length, 1);
+      await host({
+        type: "transcript",
+        items: [userItem("1", "older"), userItem("2", "/review"), userItem("3", "look at @src/a.ts")],
+      });
+      const searches = async () => (await sent()).filter((m) => m.type === "findMentions").length;
+      const before = await searches();
+      await page.keyboard.press("ArrowUp");
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(await searches(), before, "no list is asked for");
+      await page.keyboard.press("ArrowUp");
+      assert.equal(await box(), "/review");
+      await page.keyboard.press("ArrowUp");
+      assert.equal(await box(), "older");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await clearSent();
+      await page.keyboard.press("Enter");
+      const again = await lastSent("send");
+      assert.equal(again?.text, "look at @src/a.ts");
+      assert.deepEqual(again?.mentions, first?.mentions);
+    });
+
+    it("a prompt put back in the box carries its mentions again", async () => {
+      await page.click("textarea");
+      await page.keyboard.type("see @a");
+      await answerMention("a", ["src/a.ts"]);
+      await page.keyboard.press("Enter");
+      await page.keyboard.type("please");
+      await page.keyboard.press("Enter");
+      const first = await lastSent("send");
+      await clearSent();
+      await host({ type: "restoreInput", text: "see @src/a.ts please" });
+      await page.keyboard.press("Enter");
+      assert.deepEqual((await lastSent("send"))?.mentions, first?.mentions);
+    });
+
+    it("asks before a changed agent form is thrown away, by Escape, Cancel or the import", async () => {
+      await host({ type: "showAgents" });
+      await host({ type: "agents", view: AGENTS });
+      await page.click('[data-testid="agents-new"]');
+      await page.type('[data-testid="agent-prompt"]', "A long prompt");
+      await page.keyboard.press("Escape");
+      assert.equal(await focused(), "agent-keep", "keeping it is the default");
+      await page.keyboard.press("Enter");
+      assert.equal(await fieldValue("agent-prompt"), "A long prompt");
+      assert.equal(await focused(), "agent-prompt");
+      await host({ type: "showAgents", import: true });
+      await page.click('[data-testid="agent-keep"]');
+      await page.click('[data-testid="agent-cancel"]');
+      await page.click('[data-testid="agent-discard"]');
+      assert.ok(await page.$('[data-testid="agents-list"]'));
+      // An untouched form closes at once.
+      await page.click('[data-testid="agents-new"]');
+      await page.keyboard.press("Escape");
+      assert.ok(await page.$('[data-testid="agents-list"]'));
+    });
+
+    it("Ctrl+F does nothing while a panel covers the chat", async () => {
+      await host({ type: "showAgents" });
+      await host({ type: "agents", view: AGENTS });
+      await page.click('[data-testid="agents-new"]');
+      await page.keyboard.down("Control");
+      await page.keyboard.press("f");
+      await page.keyboard.up("Control");
+      assert.equal(await focused(), "agent-name");
+      assert.equal(await page.$eval('[data-testid="findbar"]', (e) => (e as HTMLElement).hidden), true);
+    });
+
+    it("a confirmation with only a destructive choice starts on Cancel, also for a held Enter", async () => {
+      await host({ type: "showAgents" });
+      await host({ type: "agents", view: AGENTS });
+      await page.focus('[data-id="docs"] [data-testid="agent-delete"]');
+      await page.keyboard.down("Enter");
+      assert.equal(await focused(), "dialog-cancel");
+      await page.keyboard.down("Enter"); // the key repeats
+      await page.keyboard.up("Enter");
+      assert.equal(await lastSent("deleteAgent"), undefined);
+    });
+
+    it("state pushes leave the keyboard focus in the header and History", async () => {
+      const sessions = ["a", "b"].map((id) => ({
+        ...({ parentID: null, cost: null } as object),
+        id,
+        title: id.toUpperCase(),
+        created: 1,
+        updated: 1,
+      })) as unknown as ViewState["sessions"];
+      await push({ busy: true, sessions });
+      await page.keyboard.press("Tab"); // a key, so that the focus shows
+      for (const id of ["session-title", "approval-badge", "history-button"]) {
+        await page.focus(`[data-testid="${id}"]`);
+        await push({ busy: true, sessions, steps: 15 });
+        assert.equal(await focused(), id);
+        // Also when the header did change.
+        await push({
+          busy: true,
+          sessions,
+          currentSession: { id: "ses_1", title: id },
+        } as Partial<ViewState>);
+        assert.equal(await focused(), id);
+      }
+      await page.keyboard.press("Enter");
+      await (await page.$$('[data-testid="session-item"]'))[1].focus();
+      const row = () => page.evaluate(() => document.activeElement?.textContent ?? "");
+      assert.match(await row(), /^B/);
+      await push({ busy: true, sessions, steps: 16 });
+      assert.match(await row(), /^B/);
+      sessions[1] = { ...sessions[1], running: true } as (typeof sessions)[1];
+      await push({ busy: true, sessions });
+      assert.match(await row(), /^B/, "also when a row changed");
+    });
+
+    it("state pushes leave an opened paste where it was scrolled", async () => {
+      await page.click("textarea");
+      await transfer("paste", [], { "text/plain": "line\n".repeat(200) });
+      await page.click('[data-testid="paste-open"]');
+      const top = () => page.$eval(".paste-view .paste-text", (e) => Math.round(e.scrollTop));
+      await page.$eval(".paste-view .paste-text", (e) => (e.scrollTop = 900));
+      await push({ busy: true, steps: 15 });
+      assert.equal(await top(), 900);
+    });
+
+    it("the Providers and Agents panels keep the focus on the same row's button when redrawn", async () => {
+      const same = async (sel: string, redraw: () => Promise<void>) => {
+        await page.focus(sel);
+        await redraw();
+        assert.ok(await page.$eval(sel, (e) => e === document.activeElement), sel);
+      };
+      await host({ type: "showProviders" });
+      const providers = () => host({ type: "providers", view: PROVIDERS });
+      await providers();
+      const id = PROVIDERS.connected.filter((c) => c.canDisconnect).at(-1)!.id;
+      await same(`[data-id="${id}"] [data-testid="provider-disconnect"]`, providers);
+      await page.keyboard.press("Escape");
+      await host({ type: "showAgents" });
+      const agents = () => host({ type: "agents", view: AGENTS });
+      await agents();
+      await same('[data-id="docs"] [data-testid="agent-open"]', agents);
+    });
+
+    it("the approval menu asks where a mode goes above the modes, and starts on the mode in use", async () => {
+      await push({ approval: { ...baseState().approval, mode: "balanced" } });
+      await page.click('[data-testid="approval-badge"]');
+      assert.equal(await focused(), "approval-balanced");
+      const scope = '[data-testid="approval-scope"]';
+      assert.match(await text(scope), /^Pick a mode for \(This session\)/);
+      const y = (sel: string) => page.$eval(sel, (e) => e.getBoundingClientRect().top);
+      assert.ok((await y(scope)) < (await y('[data-testid="approval-ask"]')));
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("ArrowUp");
+      assert.equal(await focused(), "approval-scope");
+      await page.keyboard.press("ArrowRight");
+      assert.match(await text(scope), /\(This folder\)/);
+      await page.click('[data-testid="approval-balanced"]');
+      assert.equal((await lastSent("setApprovalMode"))?.scope, "folder");
+    });
+
+    it("Enter while the @ list still shows the previous matches waits for the new ones", async () => {
+      await page.click("textarea");
+      await page.keyboard.type("@r");
+      await answerMention("r", ["README.md", "src/router.ts"]);
+      await page.keyboard.type("outer");
+      await page.keyboard.press("Enter");
+      assert.equal(await box(), "@router");
+      await answerMention("router", ["src/router.ts"]);
+      assert.equal(await box(), "@src/router.ts ");
+      // A row chosen with the arrows is taken as it is.
+      await page.keyboard.type("@r");
+      await answerMention("r", ["README.md", "src/router.ts"]);
+      await page.keyboard.type("o");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      assert.equal(await box(), "@src/router.ts @src/router.ts ");
+    });
+
+    it("Enter with only an attachment says that a message is needed", async () => {
+      const image = { id: "1", kind: "image", label: "x.png", detail: "10×10 · 1 KB" };
+      const hint = '[data-testid="box-hint"]';
+      await push({ attachments: [{ ...image, auto: true }] } as unknown as Partial<ViewState>);
+      await page.click("textarea");
+      await page.keyboard.press("Enter");
+      assert.equal(
+        await page.$eval(hint, (e) => (e as HTMLElement).hidden),
+        true,
+        "not for the editor's file",
+      );
+      await push({ attachments: [image] } as unknown as Partial<ViewState>);
+      await page.keyboard.press("Enter");
+      assert.match(await text(hint), /Type a message/);
+      assert.equal(await lastSent("send"), undefined);
+      await page.keyboard.type("a");
+      assert.equal(await page.$eval(hint, (e) => (e as HTMLElement).hidden), true);
+    });
+
+    it("pastes the text of copied cells, and the image when the text only names it", async () => {
+      await page.click("textarea");
+      const png: [string, string][] = [["image.png", "image/png"]];
+      const cells = { "text/plain": "a\tb\n1\t2", "text/html": "<table><tr><td>a</td></tr></table>" };
+      assert.equal(await transfer("paste", png, cells), false, "left to the box");
+      assert.equal(await lastSent("attachImage"), undefined);
+      for (const data of [
+        {},
+        { "text/plain": "https://example.com/pic?id=1" },
+        { "text/plain": "Screenshot 1.png" },
+        { "text/plain": "A cat", "text/html": '<img src="https://example.com/cat" alt="A cat">' },
+      ] as Record<string, string>[]) {
+        await clearSent();
+        assert.equal(await transfer("paste", png, data), true);
+        assert.ok(await lastSent("attachImage"), JSON.stringify(data));
+      }
+    });
+
+    it("says what can be dropped when a file is not an image", async () => {
+      assert.equal(await transfer("drop", [["a.pdf", "application/pdf"]]), true);
+      assert.match(await text('[data-testid="box-hint"]'), /images can be dropped here\. Type @/);
+      assert.equal(await lastSent("attachImage"), undefined);
+    });
+
+    it("the message box grows when a narrower panel wraps its text", async () => {
+      await page.setViewport({ width: 700, height: 800 });
+      await page.type("textarea", "some words that fill one line only at the wide width of the panel, yes");
+      await page.setViewport({ width: 300, height: 800 });
+      await page.waitForFunction(() => {
+        const e = document.querySelector("textarea")!;
+        return e.clientHeight > 40 && e.scrollHeight <= e.clientHeight;
+      });
+    });
+
+    it("/export and /compact are never sent to the model", async () => {
+      await push({ currentSession: null });
+      for (const [typed, type] of [
+        ["/export", "exportSession"],
+        ["/export as markdown", "exportSession"],
+        ["/compact", "compact"],
+        ["/compact keep the plan", "compact"],
+      ]) {
+        await clearSent();
+        await page.type("textarea", typed);
+        await page.keyboard.press("Escape"); // the command list, where it shows
+        await page.keyboard.press("Enter");
+        assert.deepEqual(await lastSent(type), { type }, typed);
+        assert.equal(await lastSent("send"), undefined, typed);
+      }
+      assert.match(await text('[data-testid="box-hint"]'), /takes no instructions/);
+    });
+
+    it("Enter twice adds an MCP server once", async () => {
+      await page.type("textarea", "/mcp");
+      await page.keyboard.press("Enter");
+      await host({ type: "mcpServers", items: [], busy: null });
+      await page.type('[data-testid="mcp-add-name"]', "srv");
+      await page.type('[data-testid="mcp-add-target"]', "npx srv");
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Enter");
+      assert.equal((await sent()).filter((m) => m.type === "mcpAdd").length, 1);
+    });
+
+    it("leaves Enter and Escape to an input method that is composing", async () => {
+      await push({ busy: true });
+      await composingKey("textarea", "Escape");
+      assert.equal(await lastSent("stop"), undefined);
+      await page.click('[data-testid="session-title"]');
+      await composingKey('[data-testid="rename-input"]', "Enter");
+      assert.ok(await page.$('[data-testid="rename-input"]'), "still renaming");
+      await page.keyboard.press("Escape");
+      await openRules();
+      await page.type('[data-testid="rule-pattern"]', "x");
+      await composingKey('[data-testid="rule-pattern"]', "Enter");
+      assert.equal(await lastSent("setSessionRules"), undefined);
+      await composingKey('[data-testid="rule-pattern"]', "Escape");
+      assert.ok(await page.$('[data-testid="rules-editor"]'), "the panel stays");
+    });
+
+    it("Escape closes Find from its buttons too", async () => {
+      await page.keyboard.down("Control");
+      await page.keyboard.press("f");
+      await page.keyboard.up("Control");
+      await page.focus('[data-testid="find-next"]');
+      await page.keyboard.press("Escape");
+      assert.equal(await page.$eval('[data-testid="findbar"]', (e) => (e as HTMLElement).hidden), true);
+    });
+
+    it("Shift+Tab twice in a row moves two agents on", async () => {
+      await push({ agents: ["build", "plan", "docs"].map((id) => ({ id, name: id })) });
+      await page.click("textarea");
+      await page.keyboard.down("Shift");
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Tab");
+      await page.keyboard.up("Shift");
+      assert.deepEqual(
+        (await sent()).filter((m) => m.type === "selectAgent").map((m) => m.id),
+        ["plan", "docs"],
+      );
+    });
+
+    it("/btw while an aside is answered keeps the follow-up already typed there", async () => {
+      await host({
+        type: "aside",
+        aside: {
+          status: "running",
+          turns: [{ question: "q", answer: "", done: false, error: null }],
+          error: null,
+          activity: null,
+        },
+      });
+      await page.type('[data-testid="aside-input"]', "my follow-up");
+      await page.type("textarea", "/btw other");
+      await page.keyboard.press("Enter");
+      assert.equal(await fieldValue("aside-input"), "my follow-up other");
+    });
+
     it("keeps the model menu on the message box while searching", async () => {
       const rects = () =>
         page.evaluate(() => {
@@ -460,6 +977,56 @@ describe(
       assert.ok(up.gap > 300 && up.jump, `scrolled up: ${JSON.stringify(up)}`);
     });
 
+    it("never takes typing meant for the message box, or a second press, as an answer to a request", async () => {
+      const perm = (id: string, resource: string): TranscriptItem => ({
+        kind: "permission",
+        id: `permission:${id}`,
+        status: "pending",
+        sensitive: [],
+        request: {
+          id,
+          sessionID: "ses_1",
+          action: "shell",
+          resources: [resource],
+          patterns: [],
+          canAlways: false,
+          message: null,
+        } as unknown as Extract<TranscriptItem, { kind: "permission" }>["request"],
+      });
+      const answers = async () => (await sent()).filter((m) => m.type === "respondPermission");
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await page.click("textarea");
+      await page.keyboard.type("please also");
+      await host({ type: "transcript", items: [perm("p1", "git push --force"), perm("p2", "rm -rf /")] });
+      await page.keyboard.type(" check 1 test");
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await answers(), [], "typing answers nothing");
+      assert.equal(
+        await page.$eval("textarea", (t) => (t as HTMLTextAreaElement).value),
+        "please also check 1 test",
+        "the words go to the draft",
+      );
+      await page.evaluate(() => document.querySelector<HTMLElement>('[data-testid="perm-once"]')!.click());
+      assert.deepEqual(await answers(), [], "nor does a click right as it appears");
+      // After a pause the request takes the keys.
+      await page.waitForFunction(
+        () => (document.activeElement as HTMLElement).dataset.testid === "perm-once",
+      );
+      await page.keyboard.press("1");
+      assert.equal((await answers()).length, 1);
+      await host({ type: "transcript", items: [perm("p2", "rm -rf /")] });
+      await page.keyboard.press("1");
+      assert.equal((await answers()).length, 1, "a second press does not answer the next request");
+      await page.waitForFunction(
+        () => (document.activeElement as HTMLElement).dataset.testid === "perm-once",
+      );
+      await page.keyboard.press("1");
+      assert.deepEqual(
+        (await answers()).map((m) => m.requestId),
+        ["p1", "p2"],
+      );
+    });
+
     it("lets go of a fast reply on a gentle scroll up, and follows again at the end (#8)", async () => {
       await page.setViewport({ width: 700, height: 900 });
       const text = Array.from({ length: 80 }, (_, i) => `Line ${i}`).join("\n\n");
@@ -494,6 +1061,524 @@ describe(
       await new Promise((r) => setTimeout(r, 400));
       for (let i = 0; i < 3; i++) await delta();
       assert.ok((await gap()) < 2, "follows again");
+    });
+
+    // ---- requests, questions and redraws
+
+    type Req = Extract<TranscriptItem, { kind: "permission" }>["request"];
+    const askFor = (id: string, resource: string, sensitive: string[] = []): TranscriptItem => ({
+      kind: "permission",
+      id: `perm:${id}`,
+      status: "pending",
+      sensitive,
+      request: {
+        id,
+        sessionID: "ses_1",
+        action: "bash",
+        resources: [resource],
+        patterns: [],
+        canAlways: false,
+        toolId: null,
+      } as unknown as Req,
+    });
+    type Field = Extract<TranscriptItem, { kind: "form" }>["form"]["fields"][number];
+    const questions = (...fields: Field[]): TranscriptItem => ({
+      kind: "form",
+      id: "form:f1",
+      status: "pending",
+      answer: null,
+      form: { id: "f1", sessionID: "ses_1", title: "Questions", toolId: null, fields },
+    });
+    const said = (id: string, text: string): TranscriptItem => ({
+      kind: "assistant",
+      id,
+      text,
+      streaming: false,
+    });
+    const asked = (id: string, text = "question"): TranscriptItem => ({
+      kind: "user",
+      id: `user:${id}`,
+      text,
+      attachments: [],
+    });
+    const focusedOn = () =>
+      page.evaluate(() => {
+        const el = document.activeElement as HTMLElement;
+        return el.dataset.testid ?? el.className;
+      });
+    const boxText = () => page.$eval(".composer textarea", (t) => (t as HTMLTextAreaElement).value);
+    const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const selected = () => page.evaluate(() => getSelection()!.toString());
+
+    it("while a request waits for a pause in typing: Shift+Enter, emoji, shortcuts and a second request", async () => {
+      const answers = async () => (await sent()).filter((m) => m.type === "respondPermission");
+      await page.click("textarea");
+      await page.keyboard.type("ok 👍");
+      await host({ type: "transcript", items: [askFor("p1", "git push")] });
+      await page.keyboard.press("Backspace");
+      await page.keyboard.down("Shift");
+      await page.keyboard.press("Enter");
+      await page.keyboard.up("Shift");
+      // Another request takes its place while the user still types.
+      await host({ type: "transcript", items: [askFor("p2", "rm -rf /")] });
+      await page.keyboard.type("go on");
+      // Tab reaches the button, but keys still answer nothing until the pause.
+      await page.focus('[data-testid="perm-once"]');
+      await page.keyboard.down("Control");
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("1");
+      await page.keyboard.up("Control");
+      await page.keyboard.press("Space");
+      assert.deepEqual(await answers(), []);
+      assert.equal(await boxText(), "ok \ngo on ");
+      await host({
+        type: "events",
+        events: [{ type: "permission.resolved", requestId: "p2", decision: "expired" }],
+      });
+      const height = await page.$eval(".composer textarea", (t) => [t.scrollHeight, t.clientHeight]);
+      assert.ok(height[0] <= height[1] + 1, "the box fits what was added to it");
+    });
+
+    it("a request leaves the focus in a dialog or in another text field", async () => {
+      await host({
+        type: "transcript",
+        items: [
+          asked("1"),
+          said("text:a1", "Step one."),
+          {
+            kind: "turn-meta",
+            id: "meta:1",
+            models: ["p/m"],
+            steps: 1,
+            tokens: 10,
+            rate: null,
+            cost: null,
+            agent: "plan",
+          },
+        ],
+      });
+      await page.click('[data-testid="plan-comment"]');
+      await page.keyboard.type("use ");
+      await host({
+        type: "events",
+        events: [
+          {
+            type: "permission.requested",
+            request: (askFor("p1", "ls") as { request: Req }).request,
+            sensitive: [],
+          },
+        ],
+      });
+      await page.keyboard.type("1 table");
+      assert.equal(await focusedOn(), "plan-draft");
+      assert.equal(
+        await page.$eval('[data-testid="plan-draft"]', (t) => (t as HTMLTextAreaElement).value),
+        "use 1 table",
+      );
+      assert.equal(await lastSent("respondPermission"), undefined);
+    });
+
+    it("a click on its way to something else does not answer a request that appears under it", async () => {
+      await page.mouse.move(100, 800);
+      await host({ type: "transcript", items: [askFor("p1", "git push")] });
+      await page.click('[data-testid="perm-once"]');
+      assert.equal(await lastSent("respondPermission"), undefined);
+      await pause(750);
+      await page.click('[data-testid="perm-once"]');
+      assert.ok(await lastSent("respondPermission"));
+    });
+
+    it("submits a typed answer at once, by the button or Enter, and keeps the caret", async () => {
+      const field = (over: object = {}): Field =>
+        ({ key: "n", type: "string", title: "Name", ...over }) as Field;
+      const answer = async () => (await lastSent("answerForm"))?.answer;
+      const options = [{ value: "a", label: "A" }];
+      // Text, required.
+      await host({ type: "transcript", items: [questions(field({ required: true }))] });
+      await page.type('[data-testid="form-input"]', "hello world");
+      await page.click('[data-testid="form-submit"]');
+      assert.deepEqual(await answer(), { n: "hello world" });
+      await clearSent();
+      // Mid-text, a state change leaves the caret alone.
+      for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowLeft");
+      await page.focus('[data-testid="form-input"]');
+      await page.$eval('[data-testid="form-input"]', (i) => (i as HTMLInputElement).setSelectionRange(5, 5));
+      await page.keyboard.type("X");
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await page.keyboard.type("Y");
+      // Even when the dock is drawn again (a second request).
+      await host({
+        type: "events",
+        events: [
+          {
+            type: "permission.requested",
+            request: (askFor("p1", "ls") as { request: Req }).request,
+            sensitive: [],
+          },
+        ],
+      });
+      await page.keyboard.type("Z");
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await answer(), { n: "helloXYZ world" });
+      await clearSent();
+      // Other, with one Enter.
+      await host({ type: "transcript", items: [] });
+      await host({ type: "transcript", items: [questions(field({ key: "o", options, custom: true }))] });
+      await pause(750);
+      await page.click('[data-testid="form-option-other"]');
+      await page.keyboard.type("Twice");
+      await page.keyboard.press("Enter");
+      assert.deepEqual(await answer(), { o: "Twice" });
+      await clearSent();
+      // Submitting too early goes to the open question.
+      const two = questions(field({ key: "q1", options }), field({ key: "q2", title: "Last", options }));
+      await host({ type: "transcript", items: [] });
+      await host({ type: "transcript", items: [two] });
+      await pause(750);
+      await page.keyboard.press("1");
+      assert.equal(await focusedOn(), "form-option", "the next question takes the keys");
+      await page.click('[data-testid="question-tab"]');
+      await page.click('[data-testid="form-submit"]');
+      assert.equal(await text(".tab.on"), "Last");
+      assert.equal(await answer(), undefined);
+    });
+
+    it("several answers can include the user's own, through Other", async () => {
+      const options = ["a", "b"].map((v) => ({ value: v, label: v.toUpperCase() }));
+      const q = questions({ key: "m", type: "multiselect", title: "Pick", options, custom: true });
+      await host({ type: "transcript", items: [q] });
+      await page.click('[data-testid="form-option"]');
+      await page.click('[data-testid="form-option-other"]');
+      await page.keyboard.type("mine");
+      await page.click('[data-testid="form-option"]:nth-child(2)');
+      await page.click('[data-testid="form-submit"]');
+      assert.deepEqual((await lastSent("answerForm"))!.answer, { m: ["a", "b", "mine"] });
+      // Unchecked, its text goes.
+      await page.click('[data-testid="form-option-other"]');
+      await page.click('[data-testid="form-submit"]');
+      assert.deepEqual((await lastSent("answerForm"))!.answer, { m: ["a", "b"] });
+      await host({
+        type: "events",
+        events: [{ type: "form.resolved", formId: "f1", status: "answered", answer: { m: ["a", "mine"] } }],
+      });
+      await page.click('[data-testid="form-card"] summary');
+      assert.match(await text(".qcard"), /mine/, "and shows on the answered card");
+    });
+
+    it("a long command or question scrolls inside the panel, its title and answers in reach", async () => {
+      await page.setViewport({ width: 300, height: 450 });
+      const cmd = Array.from({ length: 60 }, (_, i) => `echo ${i}`).join("\n");
+      await host({ type: "transcript", items: [askFor("p1", cmd, ["x".repeat(90)])] });
+      const at = (sel: string) =>
+        page.$eval(sel, (e) => {
+          const r = e.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + 12, r.top + r.height / 2);
+          return !!hit && (e.contains(hit) || hit.contains(e)) && r.top >= 0 && r.bottom <= innerHeight;
+        });
+      assert.equal(await at(".dock-title"), true, "the title shows");
+      assert.equal(await at('[data-testid="perm-once"]'), true, "so does Yes");
+      assert.equal(await page.$eval(".cmd", (c) => c.scrollTop), 0, "the command from its start");
+      assert.match(await text('[data-testid="cmd-more"]'), /whole command \(60 lines\)/);
+      assert.equal(await page.$eval(".sensitive", (c) => c.scrollWidth <= c.clientWidth), true);
+      await page.$eval(".dock", (d) => d.scrollTo(0, d.scrollHeight));
+      assert.equal(await at('[data-testid="perm-tell"]'), true, "the rest by scrolling");
+      assert.equal(await at(".dock-title"), true, "under the title");
+      await page.$eval(".cmd", (c) => c.scrollTo(0, 200));
+      await host({ type: "transcript", items: [askFor("p1", cmd), askFor("p2", "ls")] });
+      assert.equal(await page.$eval(".cmd", (c) => c.scrollTop), 200, "a redraw keeps the place");
+      const options = Array.from({ length: 12 }, (_, i) => ({
+        value: `${i}`,
+        label: `Option ${i}`,
+        description: "What choosing this one would mean for the project.",
+      }));
+      await host({
+        type: "transcript",
+        items: [questions({ key: "q", type: "string", title: "Pick", options })],
+      });
+      assert.equal(await at('[data-testid="form-cancel"]'), true);
+      await page.$eval(".dock", (d) => d.scrollTo(0, d.scrollHeight));
+      assert.equal(await at('[data-testid="form-submit"]'), true);
+    });
+
+    it("No and Escape send what was typed for the agent", async () => {
+      await host({ type: "transcript", items: [askFor("p1", "git push")] });
+      await page.type('[data-testid="perm-tell"]', "use a branch");
+      await page.click('[data-testid="perm-deny"]');
+      const no = { type: "respondPermission", requestId: "p1", decision: "reject", message: "use a branch" };
+      assert.deepEqual(await lastSent("respondPermission"), no);
+      await clearSent();
+      await page.$eval('[data-testid="perm-tell"]', (i) => ((i as HTMLInputElement).value = ""));
+      await page.type('[data-testid="perm-tell"]', "use a branch");
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+      assert.deepEqual(await lastSent("respondPermission"), no);
+    });
+
+    it("selecting text in an output or an open prompt neither opens nor folds it", async () => {
+      const long = Array.from({ length: 12 }, () => "a long line of prompt text").join("\n");
+      const shell = {
+        kind: "tool",
+        id: "tool:1",
+        name: "bash",
+        category: "shell",
+        title: "npm test",
+        status: "completed",
+        detail: {
+          command: "npm test",
+          output: "Error: cannot find module",
+          files: [],
+          facts: [],
+          exitCode: 0,
+        },
+      } as unknown as TranscriptItem;
+      await host({ type: "transcript", items: [asked("1", long), shell] });
+      const drag = async (sel: string, y: number) => {
+        const r = await page.$eval(sel, (e) => {
+          const b = e.getBoundingClientRect();
+          return [b.left, b.top];
+        });
+        await page.mouse.move(r[0] + 2, r[1] + y);
+        await page.mouse.down();
+        await page.mouse.move(r[0] + 100, r[1] + y, { steps: 4 });
+        await page.mouse.up();
+        assert.ok((await selected()).length > 3, "text is selected");
+      };
+      await drag('[data-testid="tool-output"] pre', 8);
+      assert.equal(await lastSent("openToolText"), undefined);
+      await page.click('[data-testid="tool-output"]');
+      assert.ok(await lastSent("openToolText"), "a plain click opens it");
+      await page.click('[data-testid="prompt"]');
+      await drag(".btxt", 60);
+      const open = () => page.$eval('[data-testid="prompt"]', (b) => b.classList.contains("open"));
+      assert.equal(await open(), true);
+      await page.click('[data-testid="prompt"]');
+      assert.equal(await open(), false);
+    });
+
+    it("buttons in a reply work while it streams, and it catches up on release", async () => {
+      const delta = (d: string) =>
+        host({ type: "events", events: [{ type: "assistant.delta", partId: "s:0", delta: d }] });
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await delta("Do:\n\n```js\nfoo()\n```\n\nand then");
+      const box = (await (await page.$('[data-testid="copy-code"]'))!.boundingBox())!;
+      await page.mouse.move(box.x + 5, box.y + 5);
+      await page.mouse.down();
+      await delta(" more");
+      await delta(" words");
+      await page.mouse.up();
+      assert.equal((await lastSent("copy"))?.text, "foo()");
+      await page.waitForFunction(
+        () => document.querySelector(".msg-body")?.textContent?.endsWith("and then more words"),
+        { timeout: 2000 },
+      );
+      await delta("!");
+      assert.match(await text(".msg-body"), /more words!$/, "and goes on");
+    });
+
+    it("the plan comment being written is sent, or kept when another is opened", async () => {
+      const meta = {
+        kind: "turn-meta",
+        id: "meta:1",
+        models: ["p/m"],
+        steps: 1,
+        tokens: 10,
+        rate: null,
+        cost: null,
+        agent: "plan",
+      } as TranscriptItem;
+      await host({ type: "transcript", items: [asked("1"), said("text:a1", "Step one."), meta] });
+      const write = async (note: string) => {
+        await page.click('[data-testid="plan-comment"]');
+        await page.keyboard.type(note);
+      };
+      await write("first");
+      await page.click('[data-testid="plan-draft-save"]');
+      await write("second");
+      await page.click('[data-testid="plan-note-edit"]');
+      assert.match(await text('[data-testid="plan-notes"]'), /second/, "Edit on one keeps the other");
+      await page.click('[data-testid="plan-draft-cancel"]');
+      await write("third");
+      await page.click('[data-testid="plan-send"]');
+      const message = String((await lastSent("send"))?.text);
+      for (const note of ["first", "second", "third"]) assert.ok(message.includes(note), note);
+    });
+
+    it("Steer… on the stuck card leaves the user's own words unselected", async () => {
+      const stuck = {
+        kind: "stuck",
+        id: "stuck:1",
+        sessionID: "ses_1",
+        stuck: { reason: "repeat", calls: ["read a.ts"], count: 4, minutes: 0 },
+      } as unknown as TranscriptItem;
+      await host({ type: "transcript", items: [asked("1"), stuck] });
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await page.type("textarea", "my draft");
+      await page.click('[data-testid="stuck-steer"]');
+      await page.keyboard.type("!");
+      assert.equal(await boxText(), "my draft!");
+    });
+
+    it("a task that starts or ends keeps the text selected in older answers, and updates the buttons", async () => {
+      await host({
+        type: "transcript",
+        items: [asked("1"), said("text:a1", "An older answer to read"), asked("2"), said("text:a2", "New")],
+      });
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await page.evaluate(() => {
+        const n = document.querySelector(".msg-body p")!.firstChild!;
+        getSelection()!.setBaseAndExtent(n, 3, n, 15);
+      });
+      const rewinds = () =>
+        page.$$eval('[data-testid="rewind"]', (b) => b.map((x) => (x as HTMLButtonElement).disabled));
+      const copies = () => page.$$eval('[data-testid="copy-message"]', (b) => b.length);
+      assert.deepEqual(await rewinds(), [true, true]);
+      assert.equal(await copies(), 1);
+      await host({ type: "state", state: baseState() });
+      assert.equal(await selected(), "older answer");
+      assert.deepEqual(await rewinds(), [false, false]);
+      assert.equal(await copies(), 2);
+      // The state can say busy before the next prompt arrives: the last answer gets its buttons back.
+      await host({ type: "state", state: baseState({ busy: true }) });
+      await host({
+        type: "events",
+        events: [{ type: "user.message", id: "q3", text: "next", attachments: [], time: Date.now() }],
+      });
+      assert.equal(await copies(), 2);
+    });
+
+    it("a state change keeps the focus on the changes, pending and goal controls", async () => {
+      const pending = (id: string) => ({ id, text: id, delivery: "queue" as const, attachments: [] });
+      const st = (over: Partial<ViewState> = {}) =>
+        baseState({
+          busy: true,
+          agentChanges: {
+            status: "ok",
+            files: [{ path: "a.ts", status: "modified", additions: 1, deletions: 0 }],
+          },
+          pending: [pending("one"), pending("two")],
+          goal: { objective: "Ship", status: "active", rounds: 0, maxRounds: null, reason: null },
+          ...over,
+        } as Partial<ViewState>);
+      await host({ type: "state", state: st() });
+      await page.focus('[data-testid="agent-changes-toggle"]');
+      await page.keyboard.press("Enter");
+      assert.equal(await focusedOn(), "agent-changes-toggle");
+      await page.focus('[data-testid="goal-toggle"]');
+      await page.keyboard.press("Enter");
+      assert.equal(await focusedOn(), "goal-toggle");
+      await page.focus('[data-key="pending-switch:two"]');
+      await host({ type: "state", state: st({ pending: [pending("two")] }) });
+      assert.equal(
+        await page.evaluate(() => (document.activeElement as HTMLElement).dataset.key),
+        "pending-switch:two",
+      );
+      await host({ type: "state", state: st({ pending: [] }) });
+      assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA");
+    });
+
+    it("the searched locations stay open while the setup screen is drawn again", async () => {
+      const s = baseState({ connection: { kind: "cli-not-found", searched: ["/usr/bin"] } });
+      s.onboarding = { ...s.onboarding, stage: "not-installed" };
+      await host({ type: "state", state: s });
+      await page.click('[data-testid="onboarding"] summary');
+      await host({ type: "state", state: s });
+      assert.equal(
+        await page.$eval('[data-testid="onboarding"] details', (d) => (d as HTMLDetailsElement).open),
+        true,
+      );
+    });
+
+    it("blank reply parts between calls don't split a group; text arriving in one stands on its own", async () => {
+      const call = (id: string) =>
+        ({
+          kind: "tool",
+          id,
+          name: "read",
+          category: "read",
+          title: "a.ts",
+          status: "completed",
+          detail: { path: "/w/my-app/a.ts", files: [], facts: [], output: null },
+        }) as unknown as TranscriptItem;
+      const prefs = { ...baseState().prefs, activity: "grouped" as const };
+      await host({ type: "state", state: baseState({ prefs }) });
+      const items = [
+        asked("1"),
+        call("t1"),
+        said("text:b1", "\n\n"),
+        call("t2"),
+        said("text:b2", " "),
+        call("t3"),
+      ];
+      await host({ type: "transcript", items });
+      const groups = () => page.$$eval('[data-testid="activity-group"]', (g) => g.map((x) => x.textContent));
+      assert.deepEqual(
+        (await groups()).map((g) => /3 reads/.test(g ?? "")),
+        [true],
+      );
+      await host({ type: "events", events: [{ type: "assistant.delta", partId: "b2", delta: "Now this" }] });
+      assert.deepEqual(
+        await page.$$eval(".timeline > :not([hidden])", (e) =>
+          e.map((x) => (x.classList.contains("tl-group") ? "group" : (x as HTMLElement).dataset.id)),
+        ),
+        ["group", "text:b2", "t3"],
+      );
+    });
+
+    it("links to files open them, tasks show a box, and long words wrap", async () => {
+      await page.setViewport({ width: 300, height: 700 });
+      const word = "unbroken".repeat(14);
+      await host({
+        type: "transcript",
+        items: [
+          asked("1"),
+          said(
+            "text:a1",
+            "[one](main.ts:10) [two](C:/w/my%20app/a.ts) [web](https://x.dev)\n\n- [x] built\n- [ ] ship",
+          ),
+          { kind: "error", id: "e1", title: word, detail: word, actions: [] } as TranscriptItem,
+          { kind: "budget", id: "b1", state: "warning", text: word } as TranscriptItem,
+        ],
+      });
+      await page.click(".msg-body a:nth-of-type(1)");
+      assert.equal((await lastSent("openFile"))?.path, "main.ts:10");
+      await page.click(".msg-body a:nth-of-type(2)");
+      assert.equal((await lastSent("openFile"))?.path, "C:/w/my app/a.ts");
+      await page.click(".msg-body a:nth-of-type(3)");
+      assert.deepEqual(await lastSent("openLink"), { type: "openLink", href: "https://x.dev" });
+      assert.deepEqual(
+        await page.$$eval("li.task > .rc", (b) => b.map((x) => x.getAttribute("aria-label"))),
+        ["Done", "To do"],
+      );
+      assert.equal(await page.$eval(".conversation", (c) => c.scrollWidth <= c.clientWidth), true);
+    });
+
+    it("the open session loaded again keeps the reader's place; another one opens at its end", async () => {
+      const session = (name: string, n = 40) =>
+        Array.from({ length: n }, (_, i) =>
+          i % 2 ? said(`text:${name}${i}`, `Answer ${i}\n\nmore\n\nmore`) : asked(`${name}${i}`),
+        );
+      await host({ type: "transcript", items: session("a") });
+      await page.mouse.move(150, 300);
+      await page.mouse.wheel({ deltaY: -900 });
+      await pause(300);
+      const place = () =>
+        page.evaluate(() => {
+          const top = document.querySelector(".conversation")!.getBoundingClientRect().top;
+          return Array.from(document.querySelectorAll<HTMLElement>("[data-id]"), (e) => ({
+            id: e.dataset.id,
+            y: Math.round(e.getBoundingClientRect().top - top),
+          })).find((e) => e.y >= 0);
+        });
+      const gap = () => page.$eval(".conversation", (s) => s.scrollHeight - s.scrollTop - s.clientHeight);
+      const before = (await place())!;
+      assert.ok((await gap()) > 300);
+      await host({ type: "transcript", items: session("a", 42) });
+      const after = (await place())!;
+      assert.equal(after.id, before.id);
+      assert.ok(Math.abs(after.y - before.y) <= 2, `${before.y} → ${after.y}`);
+      assert.match(await text('[data-testid="jump-latest"]'), /2 new/);
+      await host({ type: "transcript", items: session("b") });
+      assert.ok((await gap()) < 2, "another session opens at its end");
     });
 
     it("offers Set password when the server asks for one (#6)", async () => {
@@ -1843,6 +2928,26 @@ describe(
         mode: "auto",
         scope: "session",
       });
+    });
+
+    it("folds Auto's long list of blocked commands into one row", async () => {
+      const deny = (resource: string) => ({ action: "shell", resource, effect: "deny" as const });
+      const modeRules = [
+        { action: "*", resource: "*", effect: "allow" as const },
+        ...["a *", "b *", "c *", "d *", "e *", "f *"].map(deny),
+      ];
+      const auto = () => baseState({ approval: { ...APPROVAL, mode: "auto", modeRules, rules: [OWN_RULE] } });
+      await host({ type: "state", state: auto() });
+      await page.click('[data-testid="approval-badge"]');
+      await page.click('[data-testid="approval-rules"]');
+      const shown = () =>
+        page.$$eval('[data-testid="mode-rule"]', (els) => els.filter((e) => e.checkVisibility()).length);
+      assert.equal(await shown(), 1);
+      assert.match(await text('[data-testid="mode-blocked"]'), /blocked by Auto \(6 patterns\)/);
+      await page.click('[data-testid="mode-blocked"] summary');
+      assert.equal(await shown(), 7);
+      await host({ type: "state", state: { ...auto(), steps: 99 } });
+      assert.equal(await shown(), 7, "stays open when the state is pushed");
     });
 
     it("edits the session's rules: add, edit and delete, with the mode's rules read-only", async () => {
@@ -7048,7 +8153,7 @@ describe(
         const blob: Blob = await new Promise((r) => c.toBlob((b) => r(b!), "image/png"));
         const dt = new DataTransfer();
         dt.items.add(new File([blob], "shot.png", { type: "image/png" }));
-        dt.setData("text/plain", "x\n".repeat(50));
+        dt.setData("text/plain", "shot.png");
         document
           .querySelector("textarea")!
           .dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));

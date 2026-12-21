@@ -454,7 +454,7 @@
             "custom"
           ],
           "default": "medium",
-          "markdownDescription": "Task budget used when a workspace has no remembered choice. The budget is a local safety limit per task (one agent run); it only uses cost and step figures reported by OpenCode."
+          "markdownDescription": "Task budget used when a workspace has no remembered choice. The budget is a local safety limit per task (one agent run); it only uses cost and step figures reported by OpenCode. The cost includes subagents, the steps do not."
         },
         "opencodeSidecar.budget.small": {
           "type": "object",

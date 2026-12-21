@@ -17,7 +17,7 @@ Sidecar declares `untrustedWorkspaces: { supported: false }`, so it is disabled 
 
 - Every OpenCode permission request, including one raised by a subagent, takes the message box's place until you answer it. **Nothing is approved automatically.**
 - **Yes, always allow** is offered only when OpenCode supports it for that request, and OpenCode stores the rule. **Permission rules…** lists the session's rules and the folder's saved ones; removing one (after a confirmation) makes OpenCode ask again. "Tell the agent what to do instead" rejects the request and hands your text to the agent.
-- **Approval modes** (Ask, Balanced, Auto) are OpenCode permission rules on the session that you pick; nothing is changed in OpenCode's config, and switching to Auto asks first (until you choose _Don't ask again_). Even in Auto, destructive commands (`rm -rf`, force pushes, `git reset --hard` and the like) are blocked.
+- **Approval modes** (Ask, Balanced, Auto) are OpenCode permission rules on the session that you pick; nothing is changed in OpenCode's config, and switching to Auto asks first (until you choose _Don't ask again_). Even in Auto, common destructive commands (`rm -rf`, force pushes, `git reset --hard` and the like) are blocked. Patterns cannot cover every way to write a command, so treat this as a safety net, not a sandbox.
 - **Sensitive path warnings** are added for `.env` files (templates such as `.env.example` excluded), SSH keys, GnuPG, private keys and certificates (`.pem`, `.key`, …), keystores (`.jks`, `.p12`, …) and common credential files (`.npmrc`, `.netrc`, cloud CLI credentials, …). Attaching such a file yourself asks for confirmation first.
 - **`@` mentions** are checked by the extension, not trusted from the view: a file or folder must exist inside the open folder (sensitive files are confirmed as when attached), and an agent or skill must be one OpenCode lists. Anything else is dropped.
 - **Images** from the view must be base64 PNG, JPEG, GIF or WebP `data:` URIs of at most about 5 MB; other types (SVG included) are refused. Picked image files are read by OpenCode, up to its 20 MB limit.
@@ -42,7 +42,7 @@ Sidecar declares `untrustedWorkspaces: { supported: false }`, so it is disabled 
 ## Files and editor tabs
 
 - Agent changes are rebuilt from OpenCode's full-file session patches and shown as read-only virtual documents in VS Code's diff editor. Partial, binary or inconsistent patches are reported as unavailable instead of guessed. Nothing is written to disk.
-- Reviewing agent changes edits only what you choose: **Undo** is an ordinary editor edit left unsaved, deleting a file the agent created and **Keep all** / **Undo all** ask first, and **Stage kept changes** stages only the kept hunks with `git apply --cached`.
+- Reviewing agent changes edits only what you choose: **Undo** is an ordinary editor edit left unsaved (a file the agent deleted is written back to disk), deleting a file the agent created and **Keep all** / **Undo all** ask first, and **Stage kept changes** stages only the kept hunks with `git apply --cached`.
 - Agent files are written only when you save the form (a global one, or an override of a built-in agent, after asking), and `AGENTS.md` only after you confirm **Remember this** (shown as a diff first) or **Create**.
 - A tool call's full command, output or subagent prompt opens as a read-only virtual document; nothing is written to disk or executed.
 - Diff actions resolve paths only inside the open folder. File links in the chat open existing files in the editor.

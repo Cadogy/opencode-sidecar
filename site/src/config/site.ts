@@ -81,7 +81,7 @@ export const features: readonly Feature[] = [
   {
     title: "Ask, Balanced or Auto",
     description:
-      "Choose how much the agent may do without asking, per session or folder. Modes are OpenCode's own rules, and Auto still blocks destructive commands.",
+      "Choose how much the agent may do without asking, per session or folder. Modes are OpenCode's own rules, and Auto still blocks common destructive commands.",
     art: { name: "modes", anchor: "top" },
   },
   {
@@ -236,7 +236,7 @@ export const faq: readonly FaqEntry[] = [
   {
     question: "Can the agent run without asking every time?",
     answer:
-      "If you choose. The badge in the header switches between Ask, Balanced (edits in the folder run, commands ask) and Auto (everything runs; destructive commands such as rm -rf or force pushes are blocked), for one session or the folder. Modes are OpenCode's own permission rules, and OpenCode's config is never changed.",
+      "If you choose. The badge in the header switches between Ask, Balanced (edits in the folder run, commands ask) and Auto (everything runs; common destructive commands such as rm -rf or force pushes are blocked), for one session or the folder. Modes are OpenCode's own permission rules, and OpenCode's config is never changed.",
   },
   {
     question: "Can I review the agent's plan before it starts coding?",

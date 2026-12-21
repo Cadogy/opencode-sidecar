@@ -10,7 +10,7 @@ import * as nodePath from "node:path";
 import type { AgentMode, AgentRow, AgentsView } from "../shared/model";
 import { isBuiltInAgent } from "../shared/agentName";
 import { parseRules, type PermissionRule } from "../shared/approval";
-import { draftFromFile, parseAgentFile } from "./agentFile";
+import { draftFromFile, parseAgentFile, utf8Text } from "./agentFile";
 import { YamlError } from "./yaml";
 
 /** An agent as OpenCode reports it, with what the panel shows. */
@@ -151,7 +151,7 @@ export interface AgentFileRef {
   id: string;
   path: string;
   scope: "project" | "global";
-  /** Its text; null when it could not be read. */
+  /** Its text; null when it could not be read or is not UTF-8. */
   text: string | null;
 }
 
@@ -172,7 +172,7 @@ export async function scanAgentFiles(
       const root = p.join(dir, sub);
       for (const file of await listMarkdown(root, 3)) {
         const id = p.relative(root, file).replace(/\\/g, "/").replace(/\.md$/i, "");
-        const text = await fs.readFile(file, "utf8").catch(() => null);
+        const text = await fs.readFile(file).then(utf8Text, () => null);
         out.set(id, { id, path: file, scope, text });
       }
     }
@@ -195,6 +195,8 @@ async function listMarkdown(dir: string, depth: number): Promise<string[]> {
   }
   return out;
 }
+
+const UNREADABLE = "Sidecar could not read the file as UTF-8 text.";
 
 /** Why Sidecar cannot edit a file in its form ("" when it can). */
 function readProblem(text: string): string {
@@ -237,7 +239,7 @@ export function deriveAgentRows(input: {
       problem: null,
     };
     if (file) {
-      const problem = file.text === null ? "Sidecar could not read the file." : readProblem(file.text);
+      const problem = file.text === null ? UNREADABLE : readProblem(file.text);
       const row: AgentRow = {
         ...base,
         source: file.scope,
@@ -261,7 +263,7 @@ export function deriveAgentRows(input: {
   // Files OpenCode did not load: a frontmatter problem, or a mode it does not know.
   for (const f of input.files.values()) {
     if (listed.has(f.id)) continue;
-    const why = f.text === null ? "Sidecar could not read the file." : readProblem(f.text);
+    const why = f.text === null ? UNREADABLE : readProblem(f.text);
     rows.push({
       id: f.id,
       name: f.id,

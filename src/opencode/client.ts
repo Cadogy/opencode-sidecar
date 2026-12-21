@@ -92,7 +92,8 @@ export interface EventSubscription {
 export interface EventHandlers {
   onEvent(raw: unknown): void;
   onOpen(): void;
-  onClose(error: string | null): void;
+  /** `failures`: how many reconnects in a row have failed (0 when an open stream closed). */
+  onClose(error: string | null, failures: number): void;
 }
 
 export interface OpenCodeClient {
@@ -117,7 +118,7 @@ export interface OpenCodeClient {
   runCommand(id: string, name: string, text: string, delivery?: InboxDelivery): Promise<void>;
   /** Asks OpenCode to compact the session's context. */
   compact(id: string): Promise<void>;
-  /** Runs one shell command in the session's working directory (`!command`). */
+  /** Runs one shell command in the session's working directory (`!command`); resolves once it is done. */
   runShell(id: string, command: string): Promise<void>;
   /** Connection states from OpenCode's integration list; never labels or credentials. */
   accountStatus(directory: string): Promise<AccountStatus>;
@@ -247,6 +248,8 @@ export interface OpenCodeClient {
   cancelInbox(id: string, inboxId: string): Promise<void>;
   /** Switches a waiting message between steer (next step) and queue (after the task). */
   setInboxDelivery(id: string, inboxId: string, delivery: InboxDelivery): Promise<void>;
+  /** Id of the session's first or last user message, however many messages it has; null without one. */
+  edgeUserMessage(id: string, edge: "first" | "last"): Promise<string | null>;
   /** Text of the first user message, used for local title fallbacks. */
   firstUserText(id: string): Promise<string | null>;
   subscribe(handlers: EventHandlers): EventSubscription;
@@ -351,6 +354,8 @@ type FetchLike = typeof fetch;
 type Rec = Record<string, unknown>;
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** Reconnects that fail in a row before the server is looked for again (it may have moved or stopped). */
+export const REDISCOVER_AFTER = 3;
 /** Context lines for a session diff that covers whole files (more lines than any file has). */
 export const FULL_FILE_CONTEXT = "10000000";
 
@@ -498,13 +503,16 @@ export class HttpOpenCodeClient implements OpenCodeClient {
   private async request(
     method: string,
     path: string,
-    options: { query?: Record<string, string | undefined>; body?: unknown; timeoutMs?: number } = {},
+    options: { query?: Record<string, string | undefined>; body?: unknown; timeoutMs?: number | null } = {},
   ): Promise<unknown> {
     const res = await this.fetchImpl(this.buildUrl(path, options.query), {
       method,
       headers: this.headers(options.body !== undefined),
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
+      // null: no limit, for a call that answers only when the user's own command is done.
+      ...(options.timeoutMs === null
+        ? {}
+        : { signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS) }),
     });
     if (res.status === 204) return undefined;
     const text = await res.text();
@@ -667,7 +675,11 @@ export class HttpOpenCodeClient implements OpenCodeClient {
   }
 
   async runShell(id: string, command: string): Promise<void> {
-    await this.request("POST", `/api/session/${encodeURIComponent(id)}/shell`, { body: { command } });
+    // OpenCode answers when the command is done, which can take any time.
+    await this.request("POST", `/api/session/${encodeURIComponent(id)}/shell`, {
+      body: { command },
+      timeoutMs: null,
+    });
   }
 
   async accountStatus(directory: string): Promise<AccountStatus> {
@@ -1235,6 +1247,17 @@ export class HttpOpenCodeClient implements OpenCodeClient {
     );
   }
 
+  async edgeUserMessage(id: string, edge: "first" | "last"): Promise<string | null> {
+    const d = rec(
+      await this.request("GET", `/api/session/${encodeURIComponent(id)}/message`, {
+        query: { order: edge === "first" ? "asc" : "desc", limit: "10", type: "user" },
+      }),
+    );
+    const list = Array.isArray(d.data) ? d.data : [];
+    for (const m of list) if (rec(m).type === "user") return str(rec(m).id);
+    return null;
+  }
+
   async firstUserText(id: string): Promise<string | null> {
     // A fresh request without a cursor may use `order`.
     const d = rec(
@@ -1252,12 +1275,15 @@ export class HttpOpenCodeClient implements OpenCodeClient {
     let disposed = false;
     let controller: AbortController | null = null;
     let attempt = 0;
+    /** Reconnects that failed since the stream was last open. */
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
     const connect = async (): Promise<void> => {
       if (disposed) return;
       controller = new AbortController();
       let error: string;
+      let opened = false;
       try {
         const res = await this.fetchImpl(this.buildUrl("/api/event"), {
           headers: { ...this.headers(false), accept: "text/event-stream" },
@@ -1266,6 +1292,7 @@ export class HttpOpenCodeClient implements OpenCodeClient {
         if (!res.ok || !res.body)
           throw new OpenCodeHttpError(res.status, null, `Event stream failed: HTTP ${res.status}`);
         attempt = 0;
+        opened = true;
         handlers.onOpen();
         const parser = new SseParser();
         const decoder = new TextDecoder();
@@ -1286,7 +1313,8 @@ export class HttpOpenCodeClient implements OpenCodeClient {
         error = e instanceof Error ? e.message : String(e);
       }
       if (disposed) return;
-      handlers.onClose(error);
+      failures = opened ? 0 : failures + 1;
+      handlers.onClose(error, failures);
       const delay = this.reconnectDelays[Math.min(attempt, this.reconnectDelays.length - 1)];
       attempt++;
       timer = setTimeout(() => void connect(), delay);

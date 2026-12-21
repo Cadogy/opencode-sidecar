@@ -10,6 +10,7 @@ import {
   deriveTaskFromHistory,
   oneLine,
   permissionDetail,
+  runSteps,
   summarizeTask,
   type TaskNotice,
   type TaskRecord,
@@ -23,7 +24,7 @@ import type { AgentDetail, ConfigSources } from "./agents";
 import { sessionMarkdown } from "./exportMarkdown";
 import { summarizeAnswer, validateAnswer } from "./forms";
 import { reconstructSides, type FileSides } from "./patch";
-import { rewindPreview, stepFiles } from "./review";
+import { pathKey, recordedStepFiles, rewindPreview, stepFiles } from "./review";
 import {
   SessionWatch,
   STRIP_MAX,
@@ -80,6 +81,7 @@ import type {
   UsageInfo,
   UsageStats,
 } from "../shared/model";
+import { categorize, describeTool } from "../shared/tools";
 import { stampTime, Transcript } from "../shared/transcript";
 import {
   APPROVAL_MODES,
@@ -183,8 +185,27 @@ export const HISTORY_LIMIT = 400;
 export const MAX_HISTORY = 2000;
 /** Workspace-state key of the side-question sessions not deleted yet. */
 export const ASIDES_KEY = "opencodeSidecar.asides";
+/** Workspace-state key of the titles the user gave sessions, by session id. */
+export const TITLES_KEY = "opencodeSidecar.titles";
+const MAX_TITLES = 200;
 /** Messages read back to find what a rewind would revert (the history's tail). */
 const MAX_REWIND_MESSAGES = 2000;
+
+/** The files a session's steps changed (`pathKey`), up to the message last read. */
+interface StepRecord {
+  seen: string | null;
+  files: Set<string>;
+  /** At least one step has a snapshot; without any, nothing can be said. */
+  recorded: boolean;
+  /** Read after the session had finished, so it need not be read again. */
+  done: boolean;
+}
+
+interface ChangesCache {
+  id: string;
+  first: string | null;
+  steps: Map<string, StepRecord>;
+}
 /** What a side question asks the model, around the question itself. */
 export const ASIDE_PREFIX =
   "Side question, asked while you work. Answer it briefly from what you already know about this conversation and the code. Do not change files, run commands or continue the task.\n\n";
@@ -208,6 +229,12 @@ export function friendlyError(e: unknown, fallback: string): string {
   if (e instanceof TypeError) return `${fallback}: could not reach OpenCode.`;
   return fallback + ".";
 }
+
+/** What started a run, so Retry can start it again. */
+type RunStart = { payload: PromptPayload } | { command: string; text: string };
+
+/** How a step finishes when no other follows it; "tool-calls" means the run goes on. */
+const FINAL_STEP = new Set(["stop", "length", "error"]);
 
 export class SessionController {
   readonly transcript = new Transcript();
@@ -272,7 +299,22 @@ export class SessionController {
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
   private contextWarned = false;
-  private lastPayload: PromptPayload | null = null;
+  private lastStart: RunStart | null = null;
+  /** Prompts sent while the agent worked, by inbox id: a queued one starts a run later. */
+  private waitingPayloads = new Map<string, PromptPayload>();
+  /** Set while a prompt that starts a run is on its way to OpenCode. */
+  private starting: object | null = null;
+  /** Bumped when another session (or none) is shown, so late answers for the old one are dropped. */
+  private viewSeq = 0;
+  /**
+   * A session being loaded, with the events that arrived meanwhile: the loaded state may be
+   * older than they are. `busy` is what they say about its run, null when nothing.
+   */
+  private load: {
+    id: string;
+    events: Array<Pick<NormalizedEnvelope, "sessionID" | "events" | "parentID" | "created">>;
+    busy: boolean | null;
+  } | null = null;
   private deliveredEarly = new Set<string>();
   /**
    * Prompts and commands sent while idle that OpenCode has accepted but not yet delivered.
@@ -528,7 +570,13 @@ export class SessionController {
   /** Title shown for the current session (OpenCode's when usable, else a local fallback). */
   currentTitle(): string | null {
     if (!this.current) return null;
+    if (this.titledByUser(this.current)) return this.current.title;
     return displayTitle(this.current.title, this.firstUserText ?? this.firstTranscriptUserText());
+  }
+
+  /** The user gave the session this title in Sidecar: it is shown as it is, never "cleaned up". */
+  private titledByUser(s: SessionSummary | null | undefined): boolean {
+    return !!s && this.store.get<Record<string, string>>(TITLES_KEY)?.[s.id] === s.title;
   }
 
   private firstTranscriptUserText(): string | null {
@@ -541,7 +589,7 @@ export class SessionController {
     return this.sessions.map((session) => {
       const working = this.running.has(session.id) || (session.id === this.current?.id && this.busy);
       const s = working ? { ...session, running: true } : session;
-      if (isUsableTitle(s.title)) return s;
+      if (isUsableTitle(s.title) || this.titledByUser(s)) return s;
       if (s.id === this.current?.id) return { ...s, title: this.currentTitle() ?? "Untitled session" };
       if (!this.titleCache.has(s.id)) {
         this.titleCache.set(s.id, null);
@@ -565,6 +613,9 @@ export class SessionController {
     if (this.directory === directory && (this.models !== null || this.loadingDirectory === directory)) return;
     // A side question belongs to the folder it was asked in.
     if (this.aside) void this.closeAside();
+    // A session of the old folder still loading must not open in this one.
+    this.loadToken++;
+    this.load = null;
     this.directory = directory;
     this.loadingDirectory = directory;
     this.clearSession();
@@ -593,6 +644,7 @@ export class SessionController {
     } finally {
       if (this.loadingDirectory === directory) this.loadingDirectory = null;
     }
+    if (this.directory !== directory) return;
     const rememberedSession = this.store.get<string>(this.key("session"));
     if (rememberedSession && this.sessions.some((s) => s.id === rememberedSession))
       await this.openSession(rememberedSession);
@@ -1134,10 +1186,11 @@ export class SessionController {
 
   // --------------------------------------------------------------- sessions
 
-  private clearSession(): void {
+  /** `reload`: the same session is read again, so its running task (budget, Stop, Retry) goes on. */
+  private clearSession(reload = false): void {
+    if (!reload) this.clearRun();
     this.current = null;
     this.busy = false;
-    this.stopping = false;
     this.agentChanges = { status: "none" };
     this.patches.clear();
     this.changesVersion++;
@@ -1146,24 +1199,13 @@ export class SessionController {
     this.lastStep = null;
     this.sessionCost = null;
     this.ledger.reset();
-    this.clearDrain();
-    this.contextWarned = false;
-    this.lastPayload = null;
     this.firstUserText = null;
-    this.deliveredEarly.clear();
-    this.undelivered.clear();
     this.subagents.reset();
     this.viewer = null;
     this.viewerToken++;
     this.task = null;
     this.execActive = false;
-    this.taskStopReason = null;
     this.pendingStartsTask.clear();
-    this.ownRun = false;
-    this.run = { steps: 0, sinceUser: 0, agent: null };
-    this.budget.reset();
-    clearTimeout(this.stopTimer);
-    this.goal = null;
     this.goalToken++;
     this.stuck.reset();
     this.stuckCard = null;
@@ -1175,9 +1217,29 @@ export class SessionController {
     this.sink.onTranscriptReset([]);
   }
 
+  /** Forgets the open session's run and what the user may do about it: another one is shown. */
+  private clearRun(): void {
+    this.viewSeq++;
+    this.stopping = false;
+    this.starting = null;
+    this.clearDrain();
+    this.contextWarned = false;
+    this.lastStart = null;
+    this.waitingPayloads.clear();
+    this.deliveredEarly.clear();
+    this.undelivered.clear();
+    this.taskStopReason = null;
+    this.ownRun = false;
+    this.run = { steps: 0, sinceUser: 0, agent: null };
+    this.budget.reset();
+    clearTimeout(this.stopTimer);
+    this.goal = null;
+  }
+
   /** Starts a fresh conversation. The OpenCode session is created lazily on first send. */
   async newSession(): Promise<void> {
     this.loadToken++;
+    this.load = null;
     this.nextMode = null;
     this.leaveSession();
     this.clearSession();
@@ -1194,6 +1256,8 @@ export class SessionController {
     const token = ++this.loadToken;
     const selection = this.selectionVersion;
     const max = limit ?? (id === this.current?.id ? this.historyLimit : HISTORY_LIMIT);
+    const load: NonNullable<typeof this.load> = { id, events: [], busy: null };
+    this.load = load;
     try {
       const [summary, history, rootPermissions, rootForms, inbox, active, subagents] = await Promise.all([
         this.client.getSession(id),
@@ -1220,8 +1284,11 @@ export class SessionController {
       const permissions = [...rootPermissions, ...waiting.flatMap(([p]) => p)];
       const forms = [...rootForms, ...waiting.flatMap(([, f]) => f)];
       if (token !== this.loadToken) return false;
-      if (this.current?.id !== id) this.leaveSession();
-      this.clearSession();
+      this.load = null;
+      const reload = this.current?.id === id;
+      const before = { items: this.transcript.items, task: this.task, cost: this.sessionCost };
+      if (!reload) this.leaveSession();
+      this.clearSession(reload);
       const failed = "failed" in history ? history.failed : null;
       const messages = "failed" in history ? [] : history.messages;
       this.historyLimit = max;
@@ -1237,7 +1304,10 @@ export class SessionController {
       for (const form of forms) this.subagents.apply(form.sessionID, [{ type: "form.requested", form }]);
       this.current = summary;
       this.sessionCost = summary.cost;
-      this.busy = active.has(id);
+      if (reload && before.cost !== null) this.sessionCost = Math.max(before.cost, summary.cost ?? 0);
+      // A prompt accepted but not started yet is work too, though OpenCode lists no run.
+      const sent = reload && (!!this.starting || inbox.some((i) => this.undelivered.has(i.id)));
+      this.busy = load.busy ?? (active.has(id) || sent);
       this.replayHistory(id, messages);
       // Pending requests are restored silently: reopening never replays notifications.
       for (const request of permissions) {
@@ -1247,7 +1317,8 @@ export class SessionController {
         );
       }
       for (const form of forms) this.applyLocal({ type: "form.requested", form }, true);
-      this.pending = inbox;
+      // Read apart from the messages, it can still list one that was delivered since.
+      this.pending = inbox.filter((i) => !this.transcript.has(`user:${i.id}`));
       this.execActive = this.busy;
       try {
         this.task = deriveTaskFromHistory(messages, this.busy);
@@ -1255,8 +1326,10 @@ export class SessionController {
         this.task = null;
       }
       for (const item of inbox) this.pendingStartsTask.set(item.id, item.delivery === "queue");
+      this.replayMissed(load, before.items);
+      if (reload) this.keepRun(before, load.busy !== null, messages);
       if (this.busy) {
-        this.budget.startTask(this.sessionCost);
+        if (!this.budget.active) this.budget.startTask(this.sessionCost, this.subagentCost());
         this.stuck.observe(id, [{ type: "session.busy" }], this.now());
       }
       for (const s of subagents)
@@ -1281,14 +1354,149 @@ export class SessionController {
       this.stripSessions.delete(id);
       void this.saveStrip();
       this.sink.onTranscriptReset(this.transcript.items);
+      if (token !== this.loadToken) return false;
+      // The task may have reached its limit while the event stream was down.
+      if (reload && this.busy) {
+        this.checkBudget(this.budget.recordSubagentCost(this.subagentCost()));
+        if (this.sessionCost !== null) this.checkBudget(this.budget.recordCost(this.sessionCost));
+      }
+      this.flushDeferred();
       this.sink.onStateChanged();
       void this.refreshChanges();
       void this.loadGoal(id);
       return true;
     } catch (e) {
+      // The user went on to another session: this one's failure is no news there.
+      if (token !== this.loadToken) return false;
+      this.load = null;
       this.log.error(`Opening session ${id} failed`, e);
       this.emit([{ type: "notice", level: "error", text: friendlyError(e, "Could not open the session") }]);
       return false;
+    }
+  }
+
+  /**
+   * Applies what arrived while a session loaded and its stored state may lack. Only events
+   * that can be applied twice: text and thinking are taken once complete (whether the stored
+   * part already has a streamed piece cannot be told), and step figures come from the history.
+   */
+  private replayMissed(load: NonNullable<typeof this.load>, old: readonly TranscriptItem[]): void {
+    const now = Date.now();
+    const lifecycle = load.events
+      .filter((e) => e.sessionID === load.id)
+      .flatMap((e) => e.events)
+      .filter((ev) => ev.type === "session.busy" || ev.type === "session.idle")
+      .at(-1);
+    for (const env of load.events) {
+      if (!env.sessionID) continue;
+      if (env.parentID) this.subagents.created(env.sessionID, env.parentID, load.id, env.created);
+      if (env.sessionID !== load.id) {
+        if (!this.subagents.has(env.sessionID)) continue;
+        this.subagents.apply(env.sessionID, env.events);
+        for (const ev of env.events) if (isInputRequest(ev)) this.applyLocal(ev, true);
+        continue;
+      }
+      for (const live of env.events) {
+        const ev = stampTime(live, now);
+        switch (ev.type) {
+          case "tool.started":
+          case "tool.input":
+          case "tool.shell":
+          case "tool.completed":
+          case "tool.failed": {
+            // A finished call would add its file changes to the turn a second time.
+            const tool = this.transcript.get(`tool:${ev.toolId}`);
+            const done = tool?.kind === "tool" && (tool.status === "completed" || tool.status === "failed");
+            if (!done) this.applyLocal(ev, true);
+            break;
+          }
+          case "inbox.delivered": {
+            this.applyLocal(ev, true);
+            // Its text was known only to the conversation as it was before the reload.
+            const id = `user:${ev.id}`;
+            const item = this.transcript.has(id) ? undefined : old.find((i) => i.id === id);
+            if (item) this.transcript.upsert(item);
+            break;
+          }
+          case "session.error":
+            if (!this.lastTurn().some((i) => i.kind === "error")) this.applyLocal(ev, true);
+            break;
+          case "session.idle":
+            if (live !== lifecycle) break;
+            this.transcript.apply(ev);
+            if (this.task && !this.busy) this.task = { ...this.task, status: taskStatus(ev.outcome) };
+            break;
+          case "usage.session":
+            this.sessionCost = Math.max(this.sessionCost ?? 0, ev.cost);
+            break;
+          case "user.message":
+          case "inbox.enqueued":
+          case "inbox.cancelled":
+          case "inbox.delivery":
+          case "assistant.completed":
+          case "reasoning.completed":
+          case "subagent.report":
+          case "background.notice":
+          case "permission.requested":
+          case "permission.sending":
+          case "permission.resolved":
+          case "form.requested":
+          case "form.sending":
+          case "form.resolved":
+          case "session.renamed":
+          case "session.permissions":
+          case "goal.changed":
+            this.applyLocal(ev, true);
+            break;
+          default:
+            break;
+        }
+      }
+    }
+  }
+
+  /** The conversation from its last user message on. */
+  private lastTurn(items: readonly TranscriptItem[] = this.transcript.items): readonly TranscriptItem[] {
+    let at = items.length - 1;
+    while (at > 0 && items[at].kind !== "user") at--;
+    return items.slice(Math.max(0, at));
+  }
+
+  /**
+   * After the open session was read again: its task goes on, with the steps missed while
+   * the event stream was down, and the cards OpenCode does not store come back.
+   * `live`: its run started or ended during the load, so what Sidecar followed is newer.
+   */
+  private keepRun(
+    before: { items: readonly TranscriptItem[]; task: TaskRecord | null },
+    live: boolean,
+    messages: readonly unknown[],
+  ): void {
+    const budgetStopped = before.task?.status === "budget-stopped" && this.task?.id === before.task.id;
+    if (before.task && (live || (budgetStopped && !this.busy))) this.task = before.task;
+    for (const id of this.undelivered)
+      if (!this.pending.some((p) => p.id === id)) this.undelivered.delete(id);
+    if (this.busy) {
+      const stored = runSteps(messages);
+      if (stored.steps > this.run.steps) {
+        this.budget.addMissedSteps(stored.steps - this.run.steps);
+        this.run = { ...this.run, ...stored };
+      }
+    } else {
+      if (this.subagentsActive()) this.budget.waitForSubagents();
+      else this.budget.endTask();
+      this.stopping = false;
+      this.ownRun = false;
+      clearTimeout(this.stopTimer);
+      this.closeDrain();
+    }
+    const old = this.lastTurn(before.items);
+    if (old[0]?.kind !== "user" || old[0].id !== this.lastTurn()[0]?.id) return;
+    for (const item of old) {
+      if (item.kind === "budget") this.transcript.upsert(item);
+      if (item.kind !== "error") continue;
+      const stored = this.lastTurn().find((i) => i.kind === "error");
+      this.transcript.upsert(stored ? { ...item, id: stored.id } : item);
     }
   }
 
@@ -1483,7 +1691,9 @@ export class SessionController {
       }
       const title = current
         ? (this.currentTitle() ?? "Untitled session")
-        : displayTitle(summary!.title, this.titleCache.get(id));
+        : this.titledByUser(summary)
+          ? summary!.title
+          : displayTitle(summary!.title, this.titleCache.get(id));
       let status: StripStatus;
       if (current)
         status =
@@ -1524,6 +1734,7 @@ export class SessionController {
   private titleOf(id: string): string {
     if (id === this.current?.id) return this.currentTitle() ?? "Untitled session";
     const s = this.sessions.find((x) => x.id === id) ?? this.stripSessions.get(id);
+    if (s && this.titledByUser(s)) return s.title;
     return displayTitle(s?.title, this.titleCache.get(id));
   }
 
@@ -1849,6 +2060,11 @@ export class SessionController {
   /** The open session, created on first use (like the first prompt does). */
   private async ensureSession(): Promise<SessionSummary> {
     if (this.current) return this.current;
+    const view = this.viewSeq;
+    const dir = this.directory;
+    // Drops a session still loading; one the user opens from here on wins over the new one.
+    this.loadToken++;
+    this.load = null;
     // The approval mode picked for it, or the folder's, is set as the session is created.
     const mode = this.nextMode ?? this.folderMode();
     const permissions =
@@ -1859,34 +2075,50 @@ export class SessionController {
       model: this.modelRef(),
       ...(permissions?.length ? { permissions } : {}),
     });
-    this.nextMode = null;
     if (mode && mode !== "default") this.modeHints.set(created.id, mode);
+    this.log.info(`Created session ${created.id}`);
+    this.scheduleSessionsRefresh();
+    if (view !== this.viewSeq) {
+      // The user opened another session or folder meanwhile: this one works in the background.
+      if (dir === this.directory) {
+        this.stripSessions.set(created.id, created);
+        if (this.watch.show(created.id, this.watchContext())) void this.saveStrip();
+      }
+      return created;
+    }
+    this.nextMode = null;
     this.current = created;
     this.sessionCost = created.cost ?? 0;
-    this.loadToken++;
     await this.store.update(this.key("session"), created.id);
     this.watch.opened(created.id, this.watchContext());
     this.stripSessions.set(created.id, created);
     void this.saveStrip();
-    this.log.info(`Created session ${created.id}`);
-    this.scheduleSessionsRefresh();
     return created;
   }
 
   /** Runs an OpenCode slash command; its arguments go as the command's text. */
-  async runCommand(name: string, text: string, delivery?: InboxDelivery): Promise<void> {
-    if (!this.directory) return;
+  async runCommand(name: string, text: string, delivery?: InboxDelivery): Promise<boolean> {
+    if (!this.directory) return false;
     if (!this.commands.some((c) => c.name === name)) {
       this.emit([{ type: "notice", level: "error", text: `Unknown command /${name}.` }]);
-      return;
+      return false;
     }
+    const view = this.viewSeq;
+    const wasBusy = this.busy;
     try {
       const s = await this.ensureSession();
-      await this.client.runCommand(s.id, name, text, this.busy ? delivery : undefined);
+      await this.client.runCommand(s.id, name, text, wasBusy ? delivery : undefined);
       this.log.info(`Command /${name} sent to ${s.id}`);
+      if (!wasBusy && view === this.viewSeq) {
+        // A goal goes on (and stops) by itself, and pausing one starts no run.
+        this.ownRun = name !== "goal";
+        this.lastStart = name === "goal" ? null : { command: name, text };
+      }
+      return true;
     } catch (e) {
       this.log.error(`Command /${name} failed`, e);
       this.emit([{ type: "notice", level: "error", text: friendlyError(e, `Could not run /${name}`) }]);
+      return false;
     }
   }
 
@@ -1907,9 +2139,12 @@ export class SessionController {
     }
   }
 
-  /** Runs `!command` in the session's working directory; output shows as a shell row. */
-  async runShell(command: string): Promise<void> {
-    if (!this.directory || !command.trim()) return;
+  /**
+   * Runs `!command` in the session's working directory; output shows as a shell row.
+   * Resolves once it is done, or to false when it did not run (the caller restores the line).
+   */
+  async runShell(command: string): Promise<boolean> {
+    if (!this.directory || !command.trim()) return false;
     if (this.busy) {
       this.emit([
         {
@@ -1918,24 +2153,43 @@ export class SessionController {
           text: "Wait for the agent to finish before running a shell command.",
         },
       ]);
-      return;
+      return false;
     }
+    const rows = () => this.transcript.items.filter((i) => i.id.startsWith("tool:shell-live:")).length;
+    const before = rows();
+    let sentTo: string | null = null;
     try {
       const s = await this.ensureSession();
+      sentTo = s.id;
       await this.client.runShell(s.id, command.trim());
-      this.log.info(`Shell command sent to ${s.id} (${command.length} chars)`);
+      this.log.info(`Shell command run in ${s.id} (${command.length} chars)`);
+      return true;
     } catch (e) {
+      // The request was cut off after the command had started: its row says how it goes on.
+      // In another session by now, the user cannot use the line there.
+      const left = sentTo !== null && this.current?.id !== sentTo;
+      if (!(e instanceof OpenCodeHttpError) && (left || rows() > before)) {
+        this.log.warn(`Lost the wait for a shell command: ${e instanceof Error ? e.message : String(e)}`);
+        return true;
+      }
       this.log.error("Shell command failed", e);
       this.emit([
         { type: "notice", level: "error", text: friendlyError(e, "Could not run the shell command") },
       ]);
+      return false;
     }
   }
 
   private async dispatch(payload: PromptPayload, delivery?: InboxDelivery): Promise<boolean> {
     const wasBusy = this.busy;
+    const view = this.viewSeq;
+    const starting = {};
     if (!wasBusy) {
       this.busy = true;
+      this.starting = starting;
+      this.noteLoad(true);
+      // A new task: one that still waits on its subagents is not counted into it.
+      if (payload.text !== CONTINUE_TEXT) this.budget.endTask();
       this.sink.onStateChanged();
     }
     try {
@@ -1944,8 +2198,15 @@ export class SessionController {
         ...payload,
         ...(delivery ? { delivery } : {}),
       });
+      if (view !== this.viewSeq) {
+        // Another session is open now: the prompt went to its own one, which shows it.
+        this.log.info(`Prompt sent to ${session.id}, no longer open`);
+        return true;
+      }
+      const delivered = this.deliveredEarly.has(res.id) || this.transcript.has(`user:${res.id}`);
       if (!wasBusy) this.ownRun = true;
-      this.lastPayload = payload;
+      if (!wasBusy || (delivered && delivery === "queue")) this.lastStart = { payload };
+      else if (!delivered) this.waitingPayloads.set(res.id, payload);
       if (!wasBusy && res.id && !this.deliveredEarly.has(res.id) && !this.transcript.has(`user:${res.id}`))
         this.undelivered.add(res.id);
       this.log.info(
@@ -1975,18 +2236,33 @@ export class SessionController {
       }
       return true;
     } catch (e) {
-      if (!wasBusy) this.busy = false;
       this.log.error("Sending prompt failed", e);
-      this.emit([{ type: "notice", level: "error", text: friendlyError(e, "Session failed") }]);
+      const here = view === this.viewSeq;
+      if (!wasBusy && here) {
+        this.busy = false;
+        this.stopping = false;
+        this.noteLoad(false);
+      }
+      const what = here ? "Session failed" : "Your message to the session you left was not sent";
+      this.emit([{ type: "notice", level: "error", text: friendlyError(e, what) }]);
       this.sink.onStateChanged();
       return false;
+    } finally {
+      if (this.starting === starting) this.starting = null;
     }
   }
 
-  /** Re-sends the last prompt after a failure (explicit user action). */
+  /** The open session's run started or ended while the session is read again. */
+  private noteLoad(busy: boolean): void {
+    if (this.load && this.load.id === this.current?.id) this.load.busy = busy;
+  }
+
+  /** Sends what started the failed run again (explicit user action): its prompt or command. */
   async retry(): Promise<boolean> {
-    if (this.busy || !this.lastPayload || !this.directory) return false;
-    return this.dispatch(this.lastPayload);
+    const start = this.lastStart;
+    if (this.busy || !start || !this.directory) return false;
+    if ("payload" in start) return this.dispatch(start.payload);
+    return this.runCommand(start.command, start.text);
   }
 
   /** Switches a waiting message between steer (next step) and queue (after the task). */
@@ -2025,14 +2301,18 @@ export class SessionController {
 
   /** Cancels the active execution through OpenCode's interrupt API. */
   async stop(): Promise<void> {
-    if (!this.current || !this.busy) return;
-    const id = this.current.id;
+    if (!this.busy) return;
+    const view = this.viewSeq;
     this.stopping = true;
     this.sink.onStateChanged();
+    // Before OpenCode has the prompt there is nothing to interrupt, and it would run anyway.
+    while (this.starting && view === this.viewSeq && !this.disposed) await delay(20);
+    if (view !== this.viewSeq || !this.current || !this.busy) return;
+    const id = this.current.id;
     try {
       const deadline = Date.now() + (this.timing.deliveryWaitMs ?? 3000);
       while (this.undelivered.size && this.current?.id === id && Date.now() < deadline) await delay(50);
-      if (this.current?.id !== id) return;
+      if (view !== this.viewSeq || !this.busy) return;
       const interrupted = await this.client.interrupt(id);
       this.log.info(`Interrupt ${id}: ${interrupted ? "accepted" : "nothing running"}`);
       if (!interrupted) {
@@ -2071,9 +2351,13 @@ export class SessionController {
   async renameSession(title: string): Promise<void> {
     const t = title.trim().slice(0, 200);
     if (!this.current || !t) return;
+    const id = this.current.id;
     try {
-      await this.client.renameSession(this.current.id, t);
-      this.current = { ...this.current, title: t };
+      await this.client.renameSession(id, t);
+      const titles = Object.entries(this.store.get<Record<string, string>>(TITLES_KEY) ?? {});
+      const kept = titles.filter(([k]) => k !== id).slice(1 - MAX_TITLES);
+      await this.store.update(TITLES_KEY, Object.fromEntries([...kept, [id, t]]));
+      if (this.current?.id === id) this.current = { ...this.current, title: t };
       this.sink.onStateChanged();
       void this.refreshSessions();
     } catch (e) {
@@ -2768,10 +3052,25 @@ export class SessionController {
   /** "Continue once": one explicit override for the current task; the workspace budget is unchanged. */
   async budgetContinueOnce(budgetItemId: string): Promise<boolean> {
     if (this.busy || !this.current) return false;
-    this.budget.continueOnce();
-    this.emit([{ type: "budget.resolved", id: budgetItemId, resolution: "continued" }]);
     this.log.info("Budget: continue once (one-time override)");
-    return this.dispatch({ text: CONTINUE_TEXT, files: [] });
+    return this.continueTask(budgetItemId, "continued", this.budget.continueOnce());
+  }
+
+  /** Continues a stopped task; when the prompt cannot be sent, the card and the budget stay as they were. */
+  private async continueTask(
+    budgetItemId: string,
+    resolution: "continued" | "increased",
+    undo: () => void,
+  ): Promise<boolean> {
+    const view = this.viewSeq;
+    const sent = await this.dispatch({ text: CONTINUE_TEXT, files: [] });
+    if (view !== this.viewSeq) return sent;
+    if (sent) this.emit([{ type: "budget.resolved", id: budgetItemId, resolution }]);
+    else {
+      undo();
+      this.sink.onStateChanged();
+    }
+    return sent;
   }
 
   /** Raises the workspace budget one level and continues the task. */
@@ -2782,11 +3081,13 @@ export class SessionController {
       // Already at the largest preset: behaves like one override.
       return this.budgetContinueOnce(budgetItemId);
     }
-    this.budget.increaseTo(level);
-    if (this.directory) await this.store.update(this.key("budget"), level);
-    this.emit([{ type: "budget.resolved", id: budgetItemId, resolution: "increased" }]);
-    this.log.info(`Budget increased to ${level}`);
-    return this.dispatch({ text: CONTINUE_TEXT, files: [] });
+    const key = this.key("budget");
+    const sent = await this.continueTask(budgetItemId, "increased", this.budget.increaseTo(level));
+    if (sent) {
+      await this.store.update(key, level);
+      this.log.info(`Budget increased to ${level}`);
+    }
+    return sent;
   }
 
   async budgetNewSession(budgetItemId: string): Promise<void> {
@@ -2807,9 +3108,11 @@ export class SessionController {
       const id = `budget:${++this.budgetSeq}`;
       this.taskStopReason = "budget";
       this.notify("budget-stopped", `budget:${this.current?.id}:${this.budgetSeq}`);
+      // Reached by its subagents after the agent's own turn: no run is left to end the task.
+      if (!this.busy && this.task) this.task = { ...this.task, status: "budget-stopped" };
       // Interrupting an edit could leave a file half written: let the edits running now
       // finish, then stop before the agent's next step.
-      const edits = this.busy && !this.stopping ? this.runningEdits() : [];
+      const edits = this.stopping ? [] : this.runningEdits();
       const why = signal.projected ? ", the next step would cross it" : "";
       const then = edits.length ? `stopping after ${edits.length} edit(s)` : "interrupting";
       this.log.warn(
@@ -2834,8 +3137,20 @@ export class SessionController {
         return;
       }
       this.deferred.push({ type: "budget", id, state: "stopped", text: this.strings().budgetStopped });
-      if (this.busy && !this.stopping) void this.stop();
+      this.stopForBudget();
     }
+  }
+
+  /** Stops the agent and its subagents, which would go on spending without it. */
+  private stopForBudget(): void {
+    if (this.busy && !this.stopping) void this.stop();
+    for (const v of this.subagents.views())
+      if (v.status === "running" || v.status === "waiting") void this.stopSubagent(v.sessionID);
+  }
+
+  /** What the open session's subagents cost so far, their own subagents' included. */
+  private subagentCost(): number {
+    return this.subagents.views().reduce((sum, v) => sum + (v.cost ?? 0), 0);
   }
 
   /**
@@ -2843,8 +3158,10 @@ export class SessionController {
    * succeeded. When the run that just ended did, the task goes on in a new run counted
    * together with it, unless Budget Guard's limit is reached. True when it goes on.
    */
-  private continuePastCap(outcome: "succeeded" | "failed" | "interrupted"): boolean {
-    if (outcome !== "succeeded" || !this.ownRun || !this.current || this.taskStopReason) return false;
+  private continuePastCap(outcome: "succeeded" | "failed" | "interrupted", stopped: boolean): boolean {
+    // Stop pressed as the run ended still means stop.
+    if (stopped || outcome !== "succeeded" || !this.ownRun || !this.current || this.taskStopReason)
+      return false;
     const agent = this.agents?.find((a) => a.id === (this.run.agent ?? this.selectedAgent));
     const cap = agent?.steps;
     if (!agent || !cap || (this.run.steps !== cap && this.run.sinceUser !== cap)) return false;
@@ -2859,11 +3176,21 @@ export class SessionController {
       });
       return false;
     }
+    if (this.budget.limitReached()) {
+      // The run ended before Budget Guard had to stop it, but the task has no budget left.
+      this.taskStopReason = "budget";
+      const id = `budget:${++this.budgetSeq}`;
+      this.deferred.push({ type: "budget", id, state: "stopped", text: this.strings().budgetStopped });
+      this.notify("budget-stopped", `budget:${this.current.id}:${this.budgetSeq}`);
+      if (this.task) this.task = { ...this.task, status: "budget-stopped" };
+      return true;
+    }
     const v = this.budget.view();
+    const of = v.limits.maxSteps === null ? null : v.limits.maxSteps * v.allowance;
     this.deferred.push({
       type: "notice",
       level: "info",
-      text: this.strings().agentStepsContinued(agent.name, cap, v.taskSteps, v.limits.maxSteps),
+      text: this.strings().agentStepsContinued(agent.name, cap, v.taskSteps, of),
     });
     this.log.info(`${agent.id} reached OpenCode's limit of ${cap} steps: continuing the task`);
     const id = this.current.id;
@@ -2883,13 +3210,19 @@ export class SessionController {
     this.sink.onStateChanged();
   }
 
-  /** Edit calls of the open session that are writing now, with the file each one writes. */
+  /** Edit calls of the open session and its subagents that are writing now, with each one's file. */
   private runningEdits(): Array<{ id: string; file: string }> {
     const out: Array<{ id: string; file: string }> = [];
     for (const i of this.transcript.items) {
       if (i.kind !== "tool" || i.category !== "edit" || i.status !== "running") continue;
       out.push({ id: i.id.slice("tool:".length), file: this.displayPath(i.detail.path) ?? i.title });
     }
+    for (const v of this.subagents.views())
+      for (const c of this.stuck.runningCalls(v.sessionID)) {
+        if (categorize(c.name) !== "edit") continue;
+        const d = describeTool(c.name, c.input);
+        out.push({ id: c.id, file: this.displayPath(d.path ?? undefined) ?? d.title });
+      }
     return out;
   }
 
@@ -2910,7 +3243,23 @@ export class SessionController {
     this.emit([
       { type: "budget", id: d.id, state: "stopped", text: this.strings().budgetStoppedAfter(d.file) },
     ]);
-    if (this.busy && !this.stopping) void this.stop();
+    this.stopForBudget();
+  }
+
+  /** An edit ended: when it was the last one a held-back stop waits for, stop before the next step. */
+  private editDone(toolId: string): void {
+    if (this.budgetDrain?.tools.delete(toolId) && this.budgetDrain.tools.size === 0)
+      queueMicrotask(() => this.finishDrain());
+  }
+
+  /** The agent ended by itself while its last edits finished: the card says it stopped. */
+  private closeDrain(): void {
+    const d = this.budgetDrain;
+    if (!d) return;
+    this.clearDrain();
+    const text = this.strings().budgetStoppedAfter(d.file);
+    this.deferred.push({ type: "budget", id: d.id, state: "stopped", text });
+    this.stopForBudget();
   }
 
   private clearDrain(): void {
@@ -2949,6 +3298,14 @@ export class SessionController {
       return;
     }
     if (env.sessionID) this.watchEvents(raw, env);
+    // The open session's own events are kept as they are applied (see emit).
+    if (this.load && env.sessionID && env.sessionID !== this.current?.id) {
+      this.load.events.push(env);
+      if (env.sessionID === this.load.id)
+        for (const ev of env.events)
+          if (ev.type === "session.busy" || ev.type === "session.idle")
+            this.load.busy = ev.type === "session.busy";
+    }
     if (!this.current || !env.sessionID) return;
     const root = this.current.id;
     // A prompt, command or notice (a goal's kickoff, a subagent's report) that starts a run.
@@ -2970,6 +3327,11 @@ export class SessionController {
     this.stuck.touch(root, this.now());
     const stuckChanged = this.observeStuck(env.sessionID, env.events);
     if (this.subagents.apply(env.sessionID, env.events) || stuckChanged) this.sink.onStateChanged();
+    for (const ev of env.events) {
+      if (ev.type === "tool.completed" || ev.type === "tool.failed") this.editDone(ev.toolId);
+      if (ev.type === "usage.session") this.checkBudget(this.budget.recordSubagentCost(this.subagentCost()));
+    }
+    this.flushDeferred();
     // A subagent's own output and lifecycle stay in its session; only the requests that
     // block the open session's run are shown here.
     const requests = env.events.filter(isInputRequest);
@@ -3002,10 +3364,20 @@ export class SessionController {
     if (this.disposed || !this.current) return;
     let changed = false;
     // A request the user has not answered yet (also a subagent's) is not the agent's stall.
-    const waiting = () => this.pendingRequestCount() > 0;
+    // Neither is a quiet build or test run in one of its subagents.
+    const waiting = (id: string) => this.pendingRequestCount() > 0 || this.shellBelow(id);
     for (const c of this.stuck.stalls(this.now(), waiting))
       changed = this.showStuck(c.sessionID, c.finding) || changed;
     if (changed) this.sink.onStateChanged();
+  }
+
+  /** True while a subagent started below the session runs a shell command. */
+  private shellBelow(id: string): boolean {
+    const below = new Set([id]);
+    // Parents come before their own subagents.
+    for (const v of this.subagents.views()) if (below.has(v.parentID)) below.add(v.sessionID);
+    below.delete(id);
+    return [...below].some((s) => this.stuck.runningCalls(s).some((c) => categorize(c.name) === "shell"));
   }
 
   /**
@@ -3107,7 +3479,8 @@ export class SessionController {
     // What background sessions wait on is read again: nothing that changed meanwhile is notified.
     this.scanned.clear();
     if (this.current) await this.openSession(this.current.id);
-    else await this.refreshSessions();
+    // Also with a session open: the others may have finished while the stream was down.
+    await this.refreshSessions();
   }
 
   /** Inbox bookkeeping; returns the events to forward to the transcript. */
@@ -3144,6 +3517,11 @@ export class SessionController {
         }
         const starts = this.pendingStartsTask.get(item.id) ?? (item.delivery === "queue" || !this.task);
         this.pendingStartsTask.delete(item.id);
+        // Retry starts a failed run again with what started it: a queued message, not a steer.
+        const payload = this.waitingPayloads.get(item.id);
+        this.waitingPayloads.delete(item.id);
+        if (starts && payload) this.lastStart = { payload };
+        else if (starts && item.delivery === "queue") this.lastStart = null;
         this.trackUserMessage(item.id, item.raw ?? item.text, starts);
         return [
           {
@@ -3159,6 +3537,7 @@ export class SessionController {
         this.undelivered.delete(ev.id);
         this.pending = this.pending.filter((p) => p.id !== ev.id);
         this.pendingStartsTask.delete(ev.id);
+        this.waitingPayloads.delete(ev.id);
         return [];
       case "inbox.delivery":
         this.pending = this.pending.map((p) => (p.id === ev.id ? { ...p, delivery: ev.delivery } : p));
@@ -3176,37 +3555,31 @@ export class SessionController {
         this.execActive = true;
         this.execSeq++;
         this.run = { steps: 0, sinceUser: 0, agent: null };
-        this.budget.startTask(this.sessionCost ?? 0);
+        this.budget.startTask(this.sessionCost ?? 0, this.subagentCost());
+        // Its subagents' report woke an agent whose budget is used up.
+        if (this.budget.isExceeded() && !this.stopping) void this.stop();
         break;
-      case "session.idle":
+      case "session.idle": {
+        const stopped = this.stopping;
         this.busy = false;
         this.stopping = false;
         this.execActive = false;
         this.undelivered.clear();
-        this.budget.endTask();
+        if (this.subagentsActive()) this.budget.waitForSubagents();
+        else this.budget.endTask();
         clearTimeout(this.stopTimer);
-        if (this.budgetDrain) {
-          // The agent ended by itself while its last edits finished: the card says it stopped.
-          const d = this.budgetDrain;
-          this.clearDrain();
-          this.deferred.push({
-            type: "budget",
-            id: d.id,
-            state: "stopped",
-            text: this.strings().budgetStoppedAfter(d.file),
-          });
-        }
+        this.closeDrain();
         if (!replay) {
-          if (!this.continuePastCap(ev.outcome)) this.finishTask(ev.outcome);
-          this.ownRun = false;
+          if (!this.continuePastCap(ev.outcome, stopped)) this.finishTask(ev.outcome);
+          // Its subagents' report starts the next run of the same task.
+          if (!this.subagentsActive()) this.ownRun = false;
           void this.refreshQuota();
         }
         break;
+      }
       case "tool.completed":
       case "tool.failed":
-        // The last edit a held-back budget stop waits for is done: stop before the next step.
-        if (this.budgetDrain?.tools.delete(ev.toolId) && this.budgetDrain.tools.size === 0)
-          queueMicrotask(() => this.finishDrain());
+        this.editDone(ev.toolId);
         break;
       case "permission.requested":
         if (!replay)
@@ -3267,6 +3640,7 @@ export class SessionController {
         this.run.agent = ev.agent ?? this.run.agent;
         // The model has the messages: none is waiting for delivery any more.
         this.undelivered.clear();
+        if (!replay) this.checkBudget(this.budget.stepStarted());
         break;
       case "usage.step":
         this.undelivered.clear();
@@ -3280,7 +3654,7 @@ export class SessionController {
         if (!replay) {
           this.run.steps++;
           this.run.sinceUser++;
-          this.checkBudget(this.budget.recordStep());
+          this.checkBudget(this.budget.recordStep(FINAL_STEP.has(ev.finish ?? "")));
           this.checkContext();
         }
         break;
@@ -3309,7 +3683,7 @@ export class SessionController {
         if (provider && !replay && PROVIDER_KINDS.has(friendly.kind))
           this.providerErrors.set(provider.id, `${friendly.title} ${friendly.detail}`.trim());
         const actions = friendly.actions.filter(
-          (a) => (a !== "retry" || (!replay && this.lastPayload !== null)) && (a !== "reauth" || provider),
+          (a) => (a !== "retry" || (!replay && this.lastStart !== null)) && (a !== "reauth" || provider),
         );
         const replaced: UiEvent = {
           type: "error",
@@ -3348,7 +3722,16 @@ export class SessionController {
       const now = Date.now();
       for (let i = 0; i < out.length; i++) out[i] = stampTime(out[i], now);
     }
-    for (const e of out) this.transcript.apply(e);
+    for (let i = 0; i < out.length; i++) {
+      const e = out[i];
+      const ids = this.transcript.apply(e);
+      if (replay || e.type !== "session.idle") continue;
+      // The view may have been opened mid-turn, without the turn's earlier steps.
+      const turn = ids
+        .map((id) => this.transcript.get(id))
+        .filter((x): x is TranscriptItem => x?.kind === "turn-summary" || x?.kind === "turn-meta");
+      out[i] = { ...e, turn };
+    }
     return out;
   }
 
@@ -3374,14 +3757,8 @@ export class SessionController {
 
   private finishTask(outcome: "succeeded" | "failed" | "interrupted"): void {
     if (!this.task) return;
-    const status: TaskStatus =
-      outcome === "succeeded"
-        ? "completed"
-        : outcome === "failed"
-          ? "failed"
-          : this.taskStopReason === "budget"
-            ? "budget-stopped"
-            : "stopped";
+    const ended = taskStatus(outcome);
+    const status = ended === "stopped" && this.taskStopReason === "budget" ? "budget-stopped" : ended;
     this.task = { ...this.task, status };
     // While subagents still work the task is not done; they report back and wake the session.
     if (outcome === "succeeded" && !this.subagentsActive())
@@ -3448,6 +3825,12 @@ export class SessionController {
   }
 
   private emit(events: UiEvent[]): void {
+    if (this.load && this.load.id === this.current?.id) {
+      this.load.events.push({ sessionID: this.load.id, events, parentID: null, created: null });
+      for (const ev of events)
+        if (ev.type === "session.busy" || ev.type === "session.idle")
+          this.load.busy = ev.type === "session.busy";
+    }
     let stateChanged = false;
     let changesDirty = false;
     const forwarded: UiEvent[] = [];
@@ -3482,6 +3865,87 @@ export class SessionController {
     return this.transcript.items.filter((i) => i.kind === "user").map((i) => i.id.slice("user:".length));
   }
 
+  /** Changed files that no step of the agent or its subagents changed, as OpenCode recorded them. */
+  outsideChanges: ReadonlySet<string> = new Set();
+  /** The changes cover only part of the session: its first or last prompt could not be found. */
+  changesPartial = false;
+  private changesToken = 0;
+  /** What `refreshChanges` read of the open session: its first prompt, and the step files by session. */
+  private changesOf: ChangesCache | null = null;
+
+  /**
+   * The range of the session's diff: its first prompt to its last. A long session has only
+   * its newest messages loaded, so an end that is not among them is asked for.
+   */
+  private async changesRange(
+    id: string,
+    of: ChangesCache,
+  ): Promise<{ range: { from?: string; to?: string; full: true }; partial: boolean }> {
+    const users = this.userMessageIds();
+    const edge = (e: "first" | "last") => this.client.edgeUserMessage(id, e).catch(() => null);
+    if (!this.historyMore) {
+      if (!users.length) return { range: { full: true }, partial: !!this.historyError };
+      const to = users.length > 1 ? users[users.length - 1] : undefined;
+      return { range: { from: users[0], to, full: true }, partial: false };
+    }
+    of.first ??= await edge("first");
+    const from = of.first ?? users[0];
+    const last = users[users.length - 1] ?? (await edge("last"));
+    if (!from) return { range: { full: true }, partial: true };
+    return {
+      range: { from, to: last && last !== from ? last : undefined, full: true },
+      partial: !of.first || !last,
+    };
+  }
+
+  /** The files one session's steps changed; after the first time only the newest messages are read. */
+  private async stepFilesOf(session: string, done: boolean, of: ChangesCache): Promise<StepRecord | null> {
+    const cached = of.steps.get(session);
+    if (cached?.done && done) return cached;
+    const idOf = (m: unknown) => (m as { id?: string } | null)?.id ?? null;
+    const known = (list: unknown[]) => !!cached?.seen && list.some((m) => idOf(m) === cached.seen);
+    let page = await this.client.listHistory(session, 100);
+    if (page.more && !known(page.messages))
+      page = await this.client.listHistory(session, MAX_REWIND_MESSAGES);
+    const joined = known(page.messages);
+    // Too long to read whole: nothing is said about whose changes they are.
+    if (page.more && !joined) return null;
+    const files = recordedStepFiles(page.messages);
+    const record: StepRecord = {
+      seen: idOf(page.messages[page.messages.length - 1]),
+      files: new Set([...(joined ? cached!.files : []), ...(files ?? [])]),
+      recorded: !!files || (joined && cached!.recorded),
+      done,
+    };
+    of.steps.set(session, record);
+    return record;
+  }
+
+  /** The changed files no step changed; none when OpenCode's step data is unavailable. */
+  private async findOutside(id: string, files: readonly string[], of: ChangesCache): Promise<Set<string>> {
+    // Edit tools may report absolute paths; the diff's are relative to the folder.
+    const reported = [...this.reportedEdits()].map(pathKey);
+    let rest = files.filter((f) => !reported.some((r) => r === pathKey(f) || r.endsWith("/" + pathKey(f))));
+    let recorded = false;
+    try {
+      const sessions = [
+        { id, done: false },
+        ...this.subagents.views().map((v) => ({ id: v.sessionID, done: v.status !== "running" })),
+      ];
+      for (const s of sessions) {
+        if (!rest.length) break;
+        const steps = await this.stepFilesOf(s.id, s.done, of);
+        if (!steps) return new Set();
+        recorded ||= steps.recorded;
+        rest = rest.filter((f) => !steps.files.has(pathKey(f)));
+      }
+    } catch (e) {
+      this.log.warn(`Reading the agent's steps failed: ${e instanceof Error ? e.message : String(e)}`);
+      return new Set();
+    }
+    return new Set(recorded ? rest : []);
+  }
+
   /** Files the agent reported editing (edit-tool metadata) in this session. */
   private reportedEdits(): Set<string> {
     const out = new Set<string>();
@@ -3500,13 +3964,17 @@ export class SessionController {
   async refreshChanges(): Promise<void> {
     const id = this.current?.id;
     if (!id) return;
-    const users = this.userMessageIds();
-    const range = users.length
-      ? { from: users[0], to: users.length > 1 ? users[users.length - 1] : undefined, full: true }
-      : { full: true };
+    const token = ++this.changesToken;
+    const of = this.changesOf?.id === id ? this.changesOf : { id, first: null, steps: new Map() };
+    this.changesOf = of;
     try {
+      const { range, partial } = await this.changesRange(id, of);
       const diff = await this.client.sessionDiff(id, range);
-      if (this.current?.id !== id) return;
+      const paths = diff.map((d) => d.file);
+      const outside = await this.findOutside(id, paths, of);
+      if (this.current?.id !== id || token !== this.changesToken) return;
+      this.outsideChanges = outside;
+      this.changesPartial = partial;
       this.patches.clear();
       for (const d of diff) this.patches.set(d.file, { patch: d.patch, status: d.status });
       this.changesVersion++;
@@ -3528,7 +3996,7 @@ export class SessionController {
       this.sink.onStateChanged();
     } catch (e) {
       this.log.warn(`Session diff unavailable: ${e instanceof Error ? e.message : String(e)}`);
-      if (this.current?.id !== id) return;
+      if (this.current?.id !== id || token !== this.changesToken) return;
       this.agentChanges = {
         status: "unavailable",
         reason: "OpenCode could not provide the session's snapshot diff.",
@@ -3616,6 +4084,10 @@ export class SessionController {
   get changes(): FileChange[] {
     return this.agentChanges.status === "ok" ? this.agentChanges.files : [];
   }
+}
+
+function taskStatus(outcome: "succeeded" | "failed" | "interrupted"): TaskStatus {
+  return outcome === "succeeded" ? "completed" : outcome === "failed" ? "failed" : "stopped";
 }
 
 /** Permission requests and questions, and their resolution: the events that need the user. */

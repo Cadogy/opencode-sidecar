@@ -15,6 +15,7 @@ import {
   newAgentFileWithRules,
   toAgentName,
   updateAgentFile,
+  utf8Text,
   validateAgentName,
 } from "../core/agentFile";
 import {
@@ -170,7 +171,9 @@ export class AgentsHost {
       file = ref.path;
       let before: string;
       try {
-        before = await fs.promises.readFile(file, "utf8");
+        const read = utf8Text(await fs.promises.readFile(file));
+        if (read === null) return this.fail("Not saved: the file is not UTF-8 text. Save it as UTF-8 first.");
+        before = read;
         text = updateAgentFile(before, { ...draft, name: editing });
       } catch (e) {
         return this.fail(`Sidecar could not read the file: ${e instanceof Error ? e.message : String(e)}`);

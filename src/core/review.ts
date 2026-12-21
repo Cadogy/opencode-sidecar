@@ -7,13 +7,16 @@ import { createHash } from "node:crypto";
 import type { ReviewCounts, RewindPreview } from "../shared/model";
 import type { FileSides } from "./patch";
 
+const BOM = "\uFEFF";
+
 /**
  * A file's lines, each with its terminator normalized to "\n" (the last one may have
  * none). CRLF and LF lines compare equal; the file's own line ending is put back on write.
+ * A BOM is left out: VS Code keeps it apart from a document's text, OpenCode's snapshots do not.
  */
 export function toLines(text: string): string[] {
   const out: string[] = [];
-  let i = 0;
+  let i = text.startsWith(BOM) ? 1 : 0;
   while (i < text.length) {
     const nl = text.indexOf("\n", i);
     if (nl < 0) {
@@ -137,7 +140,14 @@ export const MAX_REVIEW_BYTES = 2_000_000;
 export type FileHunks =
   | { kind: "hunks"; hunks: Hunk[]; before: string[]; after: string[] }
   /** Reviewed as a whole: binary or an incomplete snapshot ("unavailable"), or too big to split. */
-  | { kind: "file"; reason: "unavailable" | "large"; id: string };
+  | { kind: "file"; reason: "unavailable" | "large" | "line-endings"; id: string };
+
+/** The line ending the agent changed the file from (to undo it), or null when it kept it. */
+export function changedEol(sides: FileSides | null): "\n" | "\r\n" | null {
+  if (!sides?.before.includes("\n") || !sides.after.includes("\n")) return null;
+  const was = eolOf(sides.before);
+  return was === eolOf(sides.after) ? null : was;
+}
 
 function hash(parts: string[]): string {
   const h = createHash("sha1");
@@ -158,6 +168,9 @@ export function fileHunks(sides: FileSides | null, patch: string): FileHunks {
   const blocks = diffLines(before, after);
   if (!blocks || blocks.length > MAX_HUNKS)
     return { kind: "file", reason: "large", id: "file:" + hash([sides.before, sides.after]) };
+  // Every line reads the same: only the line endings changed, which no hunk can show.
+  if (!blocks.length && changedEol(sides))
+    return { kind: "file", reason: "line-endings", id: "file:" + hash([sides.before, sides.after]) };
   const seen = new Map<string, number>();
   const hunks = blocks.map((b) => {
     const oldLines = before.slice(b.aStart, b.aEnd);
@@ -439,7 +452,8 @@ export function unifiedPatch(
 /**
  * The patch that stages one file's kept hunks on top of its staged version (`index`, null
  * when Git does not track the file: it is then staged as a new file holding the baseline
- * plus the kept hunks). `newFileEol` is the line ending Git would store for a new file.
+ * plus the kept hunks). `newFileEol` is the line ending Git would store for a new file, and
+ * `newFileBom` whether it starts with a BOM.
  */
 export function keptPatch(o: {
   rel: string;
@@ -449,18 +463,71 @@ export function keptPatch(o: {
   file: { before: string[]; after: string[]; hunks: Hunk[] };
   kept: Set<string>;
   newFileEol: "\n" | "\r\n";
+  newFileBom?: boolean;
 }): { patch: string; staged: number; already: number; skipped: number } {
+  // Lines are compared without a BOM; the patch needs it back, as the file is stored.
+  const bom = o.index === null ? !!o.newFileBom : o.index.startsWith(BOM);
+  const stored = (lines: string[]) => (bom && lines.length ? [BOM + lines[0], ...lines.slice(1)] : lines);
   if (o.index === null) {
     const res = applyKept(o.file.before, o.file, o.kept);
     if (o.status === "deleted" || !res.staged) return { patch: "", ...res };
-    return { patch: unifiedPatch(o.rel, null, res.lines, o.newFileEol, o.mode), ...res };
+    return { patch: unifiedPatch(o.rel, null, stored(res.lines), o.newFileEol, o.mode), ...res };
   }
   const base = toLines(o.index);
   const res = applyKept(base, o.file, o.kept);
   if (!res.staged) return { patch: "", ...res };
   const eol = o.index.includes("\n") ? eolOf(o.index) : o.newFileEol;
   const gone = o.status === "deleted" && res.lines.length === 0;
-  return { patch: unifiedPatch(o.rel, base, gone ? null : res.lines, eol, o.mode), ...res };
+  return { patch: unifiedPatch(o.rel, stored(base), gone ? null : stored(res.lines), eol, o.mode), ...res };
+}
+
+// ------------------------------------------------------------------ whose change
+
+/**
+ * Files the agent's steps changed in these messages (as `pathKey`), or null when no step
+ * recorded a snapshot, so nothing can be said.
+ */
+export function recordedStepFiles(messages: readonly unknown[]): Set<string> | null {
+  let known = false;
+  const out = new Set<string>();
+  for (const m of messages) {
+    const r = m as { type?: unknown; snapshot?: { files?: unknown } | null } | null;
+    if (r?.type !== "assistant" || !r.snapshot || typeof r.snapshot !== "object") continue;
+    known = true;
+    if (Array.isArray(r.snapshot.files))
+      for (const f of r.snapshot.files) if (typeof f === "string" && f) out.add(pathKey(f));
+  }
+  return known ? out : null;
+}
+
+const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
+
+/** What Undo all asks: it undoes only the agent's files, and says what stays. */
+export function undoAllQuestion(o: {
+  changes: number;
+  files: number;
+  /** Files the agent created, which are deleted. */
+  created: number;
+  /** Files changed outside the agent's steps, which are left alone. */
+  outside: number;
+}): string {
+  const parts = [`Undo all ${count(o.changes, "agent change")} left in ${count(o.files, "file")}?`];
+  if (o.created)
+    parts.push(`${count(o.created, "file")} the agent created ${o.created === 1 ? "is" : "are"} deleted.`);
+  if (o.outside)
+    parts.push(
+      `${count(o.outside, "file")} changed outside the agent's steps, by you or a command, ${o.outside === 1 ? "is left as it is" : "are left as they are"}.`,
+    );
+  parts.push(
+    "Lines you edited since are left as they are, but edits made between prompts in the agent's files count as its own.",
+  );
+  return parts.join(" ");
+}
+
+/** What Undo file asks before it deletes a file. */
+export function deleteQuestion(name: string, o: { outside: boolean; edited: boolean }): string {
+  if (o.outside) return `Delete ${name}? It was created outside the agent's steps, by you or a command.`;
+  return `Delete ${name}? The agent created it.${o.edited ? " You changed it since, and those changes go too." : ""}`;
 }
 
 // ------------------------------------------------------------------ rewind
@@ -494,11 +561,11 @@ export function rewindPreview(
   steps: string[] | null,
   diff: Array<{ path: string; status: "added" | "deleted" | "modified" }> | null,
 ): RewindPreview {
-  const status = new Map((diff ?? []).map((d) => [norm(d.path), d.status]));
+  const status = new Map((diff ?? []).map((d) => [pathKey(d.path), d.status]));
   const files =
-    steps?.map((p) => ({ path: p, status: status.get(norm(p)) ?? ("modified" as const) })) ?? null;
-  const reverted = new Set((steps ?? []).map(norm));
-  const kept = steps && diff ? diff.map((d) => d.path).filter((p) => !reverted.has(norm(p))) : [];
+    steps?.map((p) => ({ path: p, status: status.get(pathKey(p)) ?? ("modified" as const) })) ?? null;
+  const reverted = new Set((steps ?? []).map(pathKey));
+  const kept = steps && diff ? diff.map((d) => d.path).filter((p) => !reverted.has(pathKey(p))) : [];
   let agentShell = 0;
   let userShell = 0;
   const edited = new Set<string>();
@@ -507,13 +574,14 @@ export function rewindPreview(
       if (/^tool:shell-(msg|live):/.test(t.id)) userShell++;
       else agentShell++;
     }
-    for (const f of t.files) edited.add(norm(f));
+    for (const f of t.files) edited.add(pathKey(f));
   }
   // Edit tools may report absolute paths; the diff's are relative to the folder.
-  const covered = (p: string) => [...edited].some((e) => e === norm(p) || e.endsWith("/" + norm(p)));
+  const covered = (p: string) => [...edited].some((e) => e === pathKey(p) || e.endsWith("/" + pathKey(p)));
   const shellFiles =
     files && agentShell + userShell > 0 ? files.map((f) => f.path).filter((p) => !covered(p)) : [];
   return { files, agentShell, userShell, shellFiles, kept };
 }
 
-const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+/** A path to compare: OpenCode's diffs, snapshots and tools can differ in slashes and case. */
+export const pathKey = (p: string) => p.replace(/\\/g, "/").toLowerCase();

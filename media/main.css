@@ -1659,6 +1659,17 @@ button:disabled {
   margin: 0.3em 0;
   padding-left: 1.4em;
 }
+/* A task's box stands where the bullet would be. */
+.msg li.task {
+  position: relative;
+  list-style: none;
+}
+.msg li.task > .rc {
+  position: absolute;
+  inset-inline-start: -1.4em;
+  width: 13px;
+  height: 13px;
+}
 .msg blockquote {
   margin: 0.4em 0;
   padding-left: 8px;
@@ -1942,6 +1953,7 @@ th {
   overflow-wrap: anywhere;
 }
 .sensitive {
+  overflow-wrap: anywhere;
   margin-top: 6px;
   padding: 4px 8px;
   border-radius: var(--radius);
@@ -2229,6 +2241,12 @@ th {
 }
 .input::placeholder {
   color: var(--vscode-input-placeholderForeground);
+}
+/* Why nothing was sent or attached. */
+.box-hint {
+  padding: 0 12px 7px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
 }
 .box-tools {
   display: flex;
@@ -2806,6 +2824,11 @@ kbd {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid var(--menu-border);
+}
+.menu-head {
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--menu-border);
 }
 .menu-list hr {
   width: 100%;
@@ -3400,6 +3423,43 @@ mark.plan-mark.hot {
   border: 1px solid var(--rail);
   border-radius: 8px;
   background: var(--box-bg);
+  overflow-y: auto;
+}
+/* A long command or many answers never push the request past the top of the chat: the dock
+   scrolls under its title, and a long command in a box of its own, so the answers stay near. */
+.bottom:has(.dock-slot:not([hidden])) {
+  max-height: max(260px, var(--chat-height, 100vh));
+}
+.bottom:has(.dock-slot:not([hidden])) > .strips {
+  min-height: 0;
+  overflow-y: auto;
+}
+.composer:has(.dock-slot:not([hidden])),
+.dock-slot:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.dock > * {
+  flex: none;
+}
+.dock > .dock-head {
+  position: sticky;
+  top: -10px;
+  z-index: 1;
+  margin: -10px -10px 0;
+  padding: 10px 10px 4px;
+  background: var(--box-bg);
+}
+.cmd-more {
+  font-size: 0.85em;
+  color: var(--vscode-editorWarning-foreground, var(--muted));
+}
+.dock > .cmd,
+.dock > .resources,
+.dock > .sensitive {
+  max-height: 25vh;
+  overflow-y: auto;
 }
 .dock.collapsed {
   padding-bottom: 10px;
@@ -3736,6 +3796,7 @@ mark.plan-mark.hot {
 
 .error-card,
 .budget-card {
+  overflow-wrap: anywhere;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 8px;
@@ -4395,6 +4456,9 @@ body.vscode-high-contrast-light .p-approval {
 .rules-note:empty,
 .rule-error:empty {
   display: none;
+}
+.rule > .rule-error {
+  flex-basis: 100%;
 }
 .rules-list {
   display: flex;

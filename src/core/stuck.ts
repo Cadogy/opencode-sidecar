@@ -80,6 +80,13 @@ export class StuckDetector {
     if (t) t.last = now;
   }
 
+  /** The session's tool calls that are running now. */
+  runningCalls(
+    sessionID: string,
+  ): Array<{ id: string; name: string; input: Record<string, unknown> | null }> {
+    return [...(this.tracks.get(sessionID)?.running ?? [])].map(([id, c]) => ({ id, ...c }));
+  }
+
   /** Applies a session's live events; returns its finding when it changed. */
   observe(sessionID: string, events: readonly UiEvent[], now: number): StuckChange[] {
     if (!events.length) return [];

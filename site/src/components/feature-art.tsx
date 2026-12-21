@@ -520,7 +520,7 @@ function Review() {
 const modes = [
   ["Ask", "Asks before every edit, command and web request"],
   ["Balanced", "Edits in the folder run; commands and the web ask"],
-  ["Auto", "Everything runs, except destructive commands"],
+  ["Auto", "Everything runs, except common destructive commands"],
 ] as const
 
 function Modes() {

@@ -30,7 +30,15 @@ export class Transcript {
     this.turnFiles.clear();
     this.toolInputs.clear();
     this.turnSteps = newTurnSteps();
-    for (const item of items) this.upsert(item);
+    // The turn number names a turn's footer and file summary: it goes on from the restored
+    // items, or the next turn would write over an earlier one's.
+    this.turn = 0;
+    for (const item of items) {
+      if (item.kind === "user") this.turn++;
+      const numbered = /^(?:summary|meta|stopped|retry):(\d+)$/.exec(item.id);
+      if (numbered) this.turn = Math.max(this.turn, Number(numbered[1]));
+      this.upsert(item);
+    }
   }
 
   get(id: string): TranscriptItem | undefined {
@@ -278,14 +286,18 @@ export class Transcript {
             changed.push(this.upsert({ ...item, status: "expired" }));
           }
         }
-        if (this.turnFiles.size) {
+        if (ev.turn) {
+          // A copy restored during the turn saw only part of it: the host's figures stand.
+          for (const item of ev.turn) changed.push(this.upsert(item));
+          this.turnFiles.clear();
+        } else if (this.turnFiles.size) {
           const files = [...this.turnFiles.values()];
           changed.push(this.upsert({ kind: "turn-summary", id: `summary:${this.turn}`, files }));
           this.turnFiles.clear();
         }
         // The footer covers the whole turn: a subagent report that wakes the session adds its steps.
         const steps = this.turnSteps;
-        if (steps.steps) {
+        if (steps.steps && !ev.turn) {
           changed.push(
             this.upsert({
               kind: "turn-meta",

@@ -181,6 +181,21 @@ export function deriveTaskFromHistory(messages: readonly unknown[], running: boo
   return last;
 }
 
+/** Finished steps since the last idle marker, and those since the last user message in it. */
+export function runSteps(messages: readonly unknown[]): { steps: number; sinceUser: number } {
+  const run = { steps: 0, sinceUser: 0 };
+  for (const raw of messages) {
+    const m = rec(raw);
+    if (m?.type === "idle") run.steps = run.sinceUser = 0;
+    else if (m?.type === "user") run.sinceUser = 0;
+    else if (m?.type === "assistant" && rec(m.tokens)) {
+      run.steps++;
+      run.sinceUser++;
+    }
+  }
+  return run;
+}
+
 // ------------------------------------------------------------ notifications
 
 /** One line, at most `max` characters, for a notification. */
