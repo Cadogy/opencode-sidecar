@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A reply that keeps hitting the output limit is no longer reported as a full context window.** When a model's replies were cut off at its output limit three times in a row, OpenCode stopped and Sidecar said the conversation was too long for the context window, although it was not full. It now says what happened: ask for smaller pieces of work, or use a model that allows longer replies. ([#9](https://github.com/Cadogy/opencode-sidecar/issues/9))
+
 ## 0.2.6 (2026-12-21)
 
 Safer permission requests, and fixes from a review of the whole extension.

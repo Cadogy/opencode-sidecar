@@ -15,6 +15,7 @@ export interface FriendlyError {
     | "auth"
     | "model-not-found"
     | "provider-setup"
+    | "output-limit"
     | "context-length"
     | "overloaded"
     | "network"
@@ -90,9 +91,22 @@ const RULES: Rule[] = [
     actions: ["reauth", "changeModel", "retry"],
   },
   {
+    // OpenCode gives up after a reply was cut off at the output limit three times in a row
+    // ("Response still truncated after two output token limit continuations"). The context
+    // is not full: a reply was too long. Before context-length, whose words it shares.
+    kind: "output-limit",
+    types: ["output-limit"],
+    test: (t) => /output token limit|still truncated after/i.test(t),
+    title: (who) =>
+      `${who} kept reaching its limit on how much one reply may be, so OpenCode stopped. Ask for the work in smaller pieces, or pick a model that allows longer replies (for a model you set up yourself, its limit.output in OpenCode's config).`,
+    actions: ["changeModel", "retry"],
+  },
+  {
     kind: "context-length",
     test: (t) =>
-      /context (length|window)|maximum context|too many tokens|prompt is too long|token limit/i.test(t),
+      /context (length|window)|maximum context|context.?overflow|too many tokens|prompt is too long|input token count.*exceeds|exceeds the maximum number of tokens/i.test(
+        t,
+      ),
     title: () =>
       "The conversation is too long for this model's context window. Start a new session or pick a model with a larger context.",
     actions: ["changeModel"],
