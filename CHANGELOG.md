@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.8 (2026-12-23)
 
 - **The count on Sidecar's icon goes away once you answer.** It stayed after the last question or permission request was answered, because VS Code ignores the usual way to clear it. It also updates as soon as you answer, not with the agent's next step.
 
