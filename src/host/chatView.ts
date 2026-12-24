@@ -355,10 +355,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         : elsewhere
           ? ` (${elsewhere} in other sessions)`
           : "");
-    const want = n ? `${n} ${tooltip}` : "";
-    const have = this.view.badge ? `${this.view.badge.value} ${this.view.badge.tooltip}` : "";
-    if (want === have) return;
-    this.view.badge = n ? { value: n, tooltip } : undefined;
+    // Cleared with 0, which VS Code hides: it ignores `undefined` for a webview view and
+    // keeps showing the last count. VS Code skips a badge that did not change.
+    this.view.badge = n ? { value: n, tooltip } : { value: 0, tooltip: "" };
   }
 
   private queueEvents(events: UiEvent[]): void {

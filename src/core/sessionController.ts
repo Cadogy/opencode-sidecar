@@ -3835,7 +3835,8 @@ export class SessionController {
     let changesDirty = false;
     const forwarded: UiEvent[] = [];
     for (const ev of events) {
-      if (/^(session\.|usage\.|inbox\.|budget|goal\.)/.test(ev.type)) stateChanged = true;
+      // Requests too: the badge on Sidecar's icon counts the ones waiting.
+      if (/^(session\.|usage\.|inbox\.|budget|goal\.|permission\.|form\.)/.test(ev.type)) stateChanged = true;
       if (ev.type === "files.changed" || ev.type === "session.idle") changesDirty = true;
       forwarded.push(...this.applyLocal(ev));
     }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The count on Sidecar's icon goes away once you answer.** It stayed after the last question or permission request was answered, because VS Code ignores the usual way to clear it. It also updates as soon as you answer, not with the agent's next step.
+
 ## 0.2.7 (2026-12-22)
 
 - **A reply that keeps hitting the output limit is no longer reported as a full context window.** When a model's replies were cut off at its output limit three times in a row, OpenCode stopped and Sidecar said the conversation was too long for the context window, although it was not full. It now says what happened: ask for smaller pieces of work, or use a model that allows longer replies. ([#9](https://github.com/Cadogy/opencode-sidecar/issues/9))

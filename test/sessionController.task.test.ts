@@ -287,6 +287,33 @@ describe("task notifications", () => {
     assert.equal(c.pendingRequestCount(), 2);
   });
 
+  it("reports a state change when a request comes and when it is answered, so the badge follows", async () => {
+    const client = new MockClient();
+    const counts: number[] = [];
+    const c: SessionController = new SessionController(
+      client,
+      new MemoryStore(),
+      {
+        onEvents() {},
+        onTranscriptReset() {},
+        onStateChanged: () => counts.push(c.pendingRequestCount()),
+      },
+      { info() {}, warn() {}, error() {} },
+      () => ({ model: "", agent: "" }),
+    );
+    await c.setDirectory(DIR);
+    await run(c, "Do it");
+    counts.length = 0;
+    c.handleRawEvent({ type: "form.created", data: { form: { ...QUESTION, sessionID: "ses_1" } } });
+    assert.equal(counts.at(-1), 1);
+    c.handleRawEvent(ev("form.replied", { id: QUESTION.id, answer: {} }));
+    assert.equal(counts.at(-1), 0);
+    c.handleRawEvent(ev("permission.asked", { id: "per_1", action: "read", resources: [".env"] }));
+    assert.equal(counts.at(-1), 1);
+    c.handleRawEvent(ev("permission.replied", { requestID: "per_1", reply: "once" }));
+    assert.equal(counts.at(-1), 0);
+  });
+
   it("notifies failures", async () => {
     const { c, notices } = setup();
     await c.setDirectory(DIR);
