@@ -8,6 +8,8 @@
 
 Free and open source. An independent community project, not affiliated with OpenCode; the official OpenCode extension is `sst-dev.opencode`.
 
+If Sidecar is useful to you, a [star on GitHub](https://github.com/Cadogy/opencode-sidecar) helps other OpenCode users find it.
+
 ## Why Sidecar
 
 OpenCode is a capable agent. Sidecar is built so you can see and steer everything it does without leaving the editor.
